@@ -1,7 +1,7 @@
 #import "MWThemeManager.h"
 
-#define THEME_PATH @"/var/mobile/Library/Preferences/com.milkyway.macos.theme.plist"
-#define THEME_DEFAULT_PATH @"/var/mobile/Library/Preferences/com.milkyway.macos.theme.default.plist"
+#define THEME_PATH @"/var/mobile/Library/Preferences/com.ministage.theme.plist"
+#define THEME_DEFAULT_PATH @"/var/mobile/Library/Preferences/com.ministage.theme.default.plist"
 
 static UIColor *colorFromDict(NSDictionary *dict) {
     if (!dict) return [UIColor grayColor];
