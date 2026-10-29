@@ -10,7 +10,7 @@ typedef NS_ENUM(NSInteger, MWWindowMode) {
 
 extern NSString *const MWPrefsDidChangeNotification;
 
-// Settings live in the "com.milkyway.reborn" preference domain (edited by the Settings bundle).
+// Settings live in the "com.ministage" preference domain (edited by the Settings bundle).
 @interface MWPrefs : NSObject
 
 + (void)start;                         // listen for changes made in Settings
@@ -18,11 +18,14 @@ extern NSString *const MWPrefsDidChangeNotification;
 + (BOOL)sidebarEnabled;                // default YES
 + (NSInteger)sidebarSide;              // 0 = left, 1 = right (default)
 + (CGFloat)sidebarOffset;              // vertical position 0...1 (default 0.45)
++ (CGFloat)sidebarScale;               // panel / icon size 0.5...1 (default 1)
++ (CGFloat)sidebarLineScale;           // edge line size 0.3...1 (default 1)
 + (NSInteger)sidebarSource;            // 0 = favorites + recent, 1 = favorites, 2 = recent
 + (NSInteger)sidebarRecentCount;       // default 5
 + (NSArray<NSString *> *)favorites;
 
 + (MWWindowMode)windowMode;
 + (BOOL)rememberFrames;                // default YES
++ (BOOL)closeKillsApp;                 // quit the app when its window is closed (default YES)
 
 @end
