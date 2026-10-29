@@ -5,8 +5,8 @@
 #import <QuartzCore/QuartzCore.h>
 
 // Touch area on the screen edge (bigger than the visible line so it is easy to grab; not scaled)
-#define MW_ZONE_W        44.0
-#define MW_ZONE_H        200.0
+#define MW_ZONE_W        56.0
+#define MW_ZONE_H        260.0
 
 // Everything below follows the "Sidebar size" / "Line size" sliders in Settings
 static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
@@ -28,18 +28,24 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 @implementation MWSidebarZone {
     CGPoint _start;
+    CGFloat _maxInward;
     BOOL _fired;
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     _start = [[touches anyObject] locationInView:self.superview];
+    _maxInward = 0;
     _fired = NO;
+}
+- (CGFloat)mw_inwardForTouch:(UITouch *)t {
+    CGPoint p = [t locationInView:self.superview];
+    CGFloat dx = p.x - _start.x;
+    return self.inwardIsPositive ? dx : -dx;
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_fired) return;
-    CGPoint p = [[touches anyObject] locationInView:self.superview];
-    CGFloat dx = p.x - _start.x;
-    CGFloat inward = self.inwardIsPositive ? dx : -dx;
-    if (inward > 8.0) {
+    CGFloat inward = [self mw_inwardForTouch:[touches anyObject]];
+    _maxInward = MAX(_maxInward, inward);
+    if (inward > 5.0) {                      // was 8pt; any small inward drag opens the panel
         _fired = YES;
         if (self.onSwipe) self.onSwipe();
     }
@@ -47,7 +53,14 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_fired) return;
     CGPoint p = [[touches anyObject] locationInView:self.superview];
+    if (_maxInward > 3.0) { _fired = YES; if (self.onSwipe) self.onSwipe(); return; }
     if (hypot(p.x - _start.x, p.y - _start.y) < 10.0 && self.onTap) self.onTap();
+}
+// The system edge-gesture gate can cancel touches that start right on the screen edge.
+// If the finger already moved inward, treat that as a swipe instead of dropping it.
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_fired) return;
+    if (_maxInward > 2.0) { _fired = YES; if (self.onSwipe) self.onSwipe(); }
 }
 @end
 
@@ -76,6 +89,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 @implementation MWSidebar {
     MWSidebarBackdrop *_backdrop;      // catches touches outside the panel while it is open
     MWSidebarZone *_zone;              // invisible touch area on the edge
+    UIScreenEdgePanGestureRecognizer *_edgePan;   // system-sanctioned edge swipe (works through the edge gesture gate)
     UIView *_handle;                   // the visible line
     UIVisualEffectView *_panel;
     UIScrollView *_scroll;
@@ -111,6 +125,11 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zone.onSwipe = ^{ [weakSelf openAnimated:YES]; };
     _zone.onTap = ^{ [weakSelf openAnimated:YES]; };
     [self addSubview:_zone];
+
+    _edgePan = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(mw_edgePan:)];
+    _edgePan.edges = UIRectEdgeRight;
+    _edgePan.delaysTouchesBegan = NO;
+    [_zone addGestureRecognizer:_edgePan];
 
     _handle = [[UIView alloc] init];
     _handle.userInteractionEnabled = NO;
@@ -210,6 +229,8 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zone.frame = [self mw_zoneFrame];
     BOOL left = [self mw_onLeft];
     _zone.inwardIsPositive = left;
+    UIRectEdge edge = left ? UIRectEdgeLeft : UIRectEdgeRight;
+    if (_edgePan.edges != edge) _edgePan.edges = edge;
     CGFloat hw = MW_HANDLE_W, hh = MW_HANDLE_H;
     _handle.frame = CGRectMake(left ? 2.0 : MW_ZONE_W - hw - 2.0, (MW_ZONE_H - hh) / 2.0, hw, hh);
     _handle.layer.cornerRadius = hw / 2.0;
@@ -232,6 +253,20 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     return (v == self) ? nil : v;
 }
 
+- (void)mw_edgePan:(UIScreenEdgePanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged)
+        [self openAnimated:YES];
+}
+
+// Where a minimized window shrinks to / grows from (the sidebar handle; bottom of the screen if it is off).
+- (CGPoint)minimizeAnchor {
+    UIView *host = self.superview;
+    if (!host) return CGPointZero;
+    if (self.hidden) return CGPointMake(CGRectGetMidX(host.bounds), host.bounds.size.height + 40.0);
+    CGRect z = [self mw_zoneFrame];
+    return CGPointMake(CGRectGetMidX(z) + ([self mw_onLeft] ? -16.0 : 16.0), CGRectGetMidY(z));
+}
+
 #pragma mark - Items
 
 - (NSArray<NSString *> *)mw_installedOnly:(NSArray<NSString *> *)ids {
@@ -250,11 +285,20 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     NSInteger source = [MWPrefs sidebarSource];            // 0 both, 1 favorites, 2 recent
     NSArray<NSString *> *favs = (source == 2) ? @[] : [self mw_installedOnly:[MWPrefs favorites]];
     NSMutableArray<NSString *> *recents = [NSMutableArray array];
+    // Minimized windows live here now (the dock was removed): always listed, never trimmed.
+    NSUInteger minimizedCount = 0;
     if (source != 1) {
-        for (NSString *bid in MWRecentBundleIDs((NSUInteger)[MWPrefs sidebarRecentCount] + favs.count)) {
-            if ([bid isEqualToString:@"com.apple.springboard"] || [favs containsObject:bid]) continue;
+        for (NSString *bid in [MWPassthroughWindow minimizedBundleIDs]) {
+            if ([favs containsObject:bid]) continue;
             [recents addObject:bid];
-            if ((NSInteger)recents.count >= [MWPrefs sidebarRecentCount]) break;
+            minimizedCount++;
+        }
+    }
+    if (source != 1) {
+        for (NSString *bid in MWRecentBundleIDs((NSUInteger)[MWPrefs sidebarRecentCount] + favs.count + minimizedCount)) {
+            if ([bid isEqualToString:@"com.apple.springboard"] || [favs containsObject:bid] || [recents containsObject:bid]) continue;
+            if ((NSInteger)recents.count >= MAX([MWPrefs sidebarRecentCount], (NSInteger)minimizedCount)) break;
+            [recents addObject:bid];
         }
     }
 
