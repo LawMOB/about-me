@@ -1,0 +1,332 @@
+#import "MWSidebar.h"
+#import "MWPrefs.h"
+#import "MWDock.h"
+#import "MWPassthroughWindow.h"
+#import <QuartzCore/QuartzCore.h>
+
+#define MW_ZONE_W        30.0     // touch area on the screen edge
+#define MW_ZONE_H        150.0
+#define MW_HANDLE_W      5.0      // visible line
+#define MW_HANDLE_H      78.0
+#define MW_PANEL_W       68.0
+#define MW_ITEM          48.0
+#define MW_ITEM_GAP      12.0
+#define MW_PANEL_PAD     10.0
+#define MW_PANEL_MARGIN  8.0
+#define MW_SECTION_GAP   10.0
+
+@interface MWSidebarButton : UIButton
+@property (nonatomic, copy) NSString *bundleID;
+@end
+
+@implementation MWSidebarButton
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    self.transform = highlighted ? CGAffineTransformMakeScale(0.9, 0.9) : CGAffineTransformIdentity;
+}
+@end
+
+@implementation MWSidebar {
+    UIView *_backdrop;                 // catches taps outside the panel while it is open
+    UIView *_zone;                     // invisible touch area on the edge
+    UIView *_handle;                   // the visible line
+    UIVisualEffectView *_panel;
+    UIScrollView *_scroll;
+    BOOL _opened;
+    BOOL _panFired;
+    CGFloat _panelHeight;
+}
+
++ (instancetype)sharedSidebar {
+    static MWSidebar *sidebar = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sidebar = [[self alloc] initWithFrame:CGRectZero]; });
+    return sidebar;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+
+    self.backgroundColor = [UIColor clearColor];
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    _backdrop = [[UIView alloc] init];
+    _backdrop.backgroundColor = [UIColor clearColor];
+    _backdrop.hidden = YES;
+    _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [_backdrop addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(backdropTapped)]];
+    [self addSubview:_backdrop];
+
+    _zone = [[UIView alloc] init];
+    _zone.backgroundColor = [UIColor clearColor];
+    [_zone addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(zonePan:)]];
+    [_zone addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(zoneTap)]];
+    [self addSubview:_zone];
+
+    _handle = [[UIView alloc] init];
+    _handle.userInteractionEnabled = NO;
+    _handle.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.6];
+    _handle.layer.cornerRadius = MW_HANDLE_W / 2.0;
+    _handle.layer.shadowColor = [UIColor blackColor].CGColor;
+    _handle.layer.shadowOpacity = 0.35;
+    _handle.layer.shadowRadius = 2;
+    _handle.layer.shadowOffset = CGSizeZero;
+    [_zone addSubview:_handle];
+
+    _panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+    _panel.clipsToBounds = YES;
+    _panel.layer.cornerRadius = 24;
+    _panel.layer.cornerCurve = kCACornerCurveContinuous;
+    _panel.layer.borderWidth = 0.5;
+    _panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    _panel.hidden = YES;
+    [self addSubview:_panel];
+
+    _scroll = [[UIScrollView alloc] init];
+    _scroll.showsVerticalScrollIndicator = NO;
+    _scroll.alwaysBounceVertical = NO;
+    [_panel.contentView addSubview:_scroll];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(prefsChanged)
+                                                 name:MWPrefsDidChangeNotification object:nil];
+    return self;
+}
+
+#pragma mark - Host
+
+- (void)attachIfNeeded {
+    UIView *host = [MWPassthroughWindow hostView];
+    if (!host) return;
+    if (self.superview != host) {
+        self.frame = host.bounds;
+        [host addSubview:self];
+    }
+    [self reloadFromPrefs];
+    [self raise];
+}
+
+- (void)raise {
+    UIView *host = self.superview;
+    if (host && host.subviews.lastObject != self) [host bringSubviewToFront:self];
+}
+
+- (void)hostBoundsDidChange {
+    if (!self.superview) return;
+    [self setNeedsLayout];
+}
+
+- (void)prefsChanged {
+    [self reloadFromPrefs];
+}
+
+- (void)reloadFromPrefs {
+    BOOL enabled = [MWPrefs sidebarEnabled];
+    self.hidden = !enabled;
+    if (!enabled) [self closeAnimated:NO];
+    else if (_opened) [self mw_rebuildItems];
+    [self setNeedsLayout];
+}
+
+#pragma mark - Layout
+
+- (BOOL)mw_onLeft {
+    return [MWPrefs sidebarSide] == 0;
+}
+
+- (CGRect)mw_zoneFrame {
+    CGSize s = self.bounds.size;
+    UIEdgeInsets in = self.safeAreaInsets;
+    CGFloat top = in.top + 20.0;
+    CGFloat free = MAX(0, s.height - in.top - in.bottom - 40.0 - MW_ZONE_H);
+    CGFloat y = round(top + free * [MWPrefs sidebarOffset]);
+    return CGRectMake([self mw_onLeft] ? 0 : s.width - MW_ZONE_W, y, MW_ZONE_W, MW_ZONE_H);
+}
+
+- (CGRect)mw_openPanelFrame {
+    CGSize s = self.bounds.size;
+    UIEdgeInsets in = self.safeAreaInsets;
+    CGFloat minY = in.top + 10.0;
+    CGFloat maxY = s.height - in.bottom - 10.0;
+    CGFloat h = MIN(_panelHeight, MAX(0, maxY - minY));
+    CGFloat midY = CGRectGetMidY([self mw_zoneFrame]);
+    CGFloat y = MAX(minY, MIN(midY - h / 2.0, maxY - h));
+    CGFloat x = [self mw_onLeft] ? MW_PANEL_MARGIN : s.width - MW_PANEL_W - MW_PANEL_MARGIN;
+    return CGRectMake(round(x), round(y), MW_PANEL_W, round(h));
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+
+    _backdrop.frame = self.bounds;
+    _zone.frame = [self mw_zoneFrame];
+    BOOL left = [self mw_onLeft];
+    _handle.frame = CGRectMake(left ? 2.0 : MW_ZONE_W - MW_HANDLE_W - 2.0,
+                               (MW_ZONE_H - MW_HANDLE_H) / 2.0, MW_HANDLE_W, MW_HANDLE_H);
+
+    if (_opened) {
+        _panel.frame = [self mw_openPanelFrame];
+        _scroll.frame = _panel.bounds;
+    }
+}
+
+// Only the edge handle (and, while open, the panel / backdrop) take touches; everything else falls through.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.01) return nil;
+    if (!_opened) {
+        CGPoint p = [self convertPoint:point toView:_zone];
+        return [_zone pointInside:p withEvent:event] ? [_zone hitTest:p withEvent:event] : nil;
+    }
+    UIView *v = [super hitTest:point withEvent:event];
+    return (v == self) ? nil : v;
+}
+
+#pragma mark - Items
+
+- (NSArray<NSString *> *)mw_installedOnly:(NSArray<NSString *> *)ids {
+    Class ctrl = NSClassFromString(@"SBApplicationController");
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *bid in ids) {
+        id app = ctrl ? [[ctrl sharedInstance] applicationWithBundleIdentifier:bid] : nil;
+        if (app && ![out containsObject:bid]) [out addObject:bid];
+    }
+    return out;
+}
+
+- (void)mw_rebuildItems {
+    for (UIView *v in [_scroll.subviews copy]) [v removeFromSuperview];
+
+    NSInteger source = [MWPrefs sidebarSource];            // 0 both, 1 favorites, 2 recent
+    NSArray<NSString *> *favs = (source == 2) ? @[] : [self mw_installedOnly:[MWPrefs favorites]];
+    NSMutableArray<NSString *> *recents = [NSMutableArray array];
+    if (source != 1) {
+        for (NSString *bid in MWRecentBundleIDs((NSUInteger)[MWPrefs sidebarRecentCount] + favs.count)) {
+            if ([bid isEqualToString:@"com.apple.springboard"] || [favs containsObject:bid]) continue;
+            [recents addObject:bid];
+            if ((NSInteger)recents.count >= [MWPrefs sidebarRecentCount]) break;
+        }
+    }
+
+    __block CGFloat y = MW_PANEL_PAD;
+    CGFloat x = (MW_PANEL_W - MW_ITEM) / 2.0;
+
+    void (^addApps)(NSArray<NSString *> *) = ^(NSArray<NSString *> *ids) {
+        for (NSString *bid in ids) {
+            MWSidebarButton *b = [MWSidebarButton buttonWithType:UIButtonTypeCustom];
+            b.bundleID = bid;
+            b.frame = CGRectMake(x, y, MW_ITEM, MW_ITEM);
+            b.clipsToBounds = YES;
+            b.layer.cornerRadius = MW_ITEM * 0.225;
+            b.layer.cornerCurve = kCACornerCurveContinuous;
+            b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentFill;
+            b.contentVerticalAlignment = UIControlContentVerticalAlignmentFill;
+            b.imageView.contentMode = UIViewContentModeScaleAspectFit;
+            [b setImage:MWIconForBundleID(bid) forState:UIControlStateNormal];
+            [b addTarget:self action:@selector(appTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [_scroll addSubview:b];
+            y += MW_ITEM + MW_ITEM_GAP;
+        }
+    };
+
+    addApps(favs);
+    if (favs.count && recents.count) {
+        y += MW_SECTION_GAP / 2.0 - MW_ITEM_GAP / 2.0 + 2.0;
+        UIView *line = [[UIView alloc] initWithFrame:CGRectMake(16, y, MW_PANEL_W - 32, 1.0 / MAX([UIScreen mainScreen].scale, 1.0))];
+        line.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.5];
+        [_scroll addSubview:line];
+        y += MW_SECTION_GAP;
+    }
+    addApps(recents);
+
+    NSUInteger count = favs.count + recents.count;
+    CGFloat contentH = count ? (y - MW_ITEM_GAP + MW_PANEL_PAD) : 0;
+    _scroll.contentSize = CGSizeMake(MW_PANEL_W, contentH);
+    _panelHeight = contentH;
+}
+
+#pragma mark - Open / close
+
+- (void)openAnimated:(BOOL)animated {
+    if (_opened || self.hidden) return;
+    [self mw_rebuildItems];
+    if (_panelHeight < 1) return;                           // nothing to show
+
+    _opened = YES;
+    _backdrop.hidden = NO;
+    _panel.hidden = NO;
+    [self raise];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+
+    CGFloat dx = ([self mw_onLeft] ? -1.0 : 1.0) * (MW_PANEL_W + 24.0);
+    _panel.transform = CGAffineTransformMakeTranslation(dx, 0);
+    _panel.alpha = 0;
+
+    void (^show)(void) = ^{
+        self->_panel.transform = CGAffineTransformIdentity;
+        self->_panel.alpha = 1;
+        self->_zone.alpha = 0;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0
+                            options:UIViewAnimationOptionAllowUserInteraction animations:show completion:nil];
+    } else {
+        show();
+    }
+}
+
+- (void)closeAnimated:(BOOL)animated {
+    if (!_opened) return;
+    _opened = NO;
+    _backdrop.hidden = YES;
+
+    CGFloat dx = ([self mw_onLeft] ? -1.0 : 1.0) * (MW_PANEL_W + 24.0);
+    void (^hide)(void) = ^{
+        self->_panel.transform = CGAffineTransformMakeTranslation(dx, 0);
+        self->_panel.alpha = 0;
+        self->_zone.alpha = 1;
+    };
+    void (^done)(BOOL) = ^(BOOL finished) {
+        if (!self->_opened) {
+            self->_panel.hidden = YES;
+            self->_panel.transform = CGAffineTransformIdentity;
+        }
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                         animations:hide completion:done];
+    } else {
+        hide();
+        done(YES);
+    }
+}
+
+#pragma mark - Actions
+
+- (void)zonePan:(UIPanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) _panFired = NO;
+    if (g.state != UIGestureRecognizerStateChanged || _panFired) return;
+
+    CGFloat tx = [g translationInView:self].x;
+    BOOL inward = [self mw_onLeft] ? (tx > 16.0) : (tx < -16.0);
+    if (inward) {
+        _panFired = YES;
+        [self openAnimated:YES];
+    }
+}
+
+- (void)zoneTap {
+    if (_opened) [self closeAnimated:YES]; else [self openAnimated:YES];
+}
+
+- (void)backdropTapped {
+    [self closeAnimated:YES];
+}
+
+- (void)appTapped:(MWSidebarButton *)button {
+    NSString *bid = button.bundleID;
+    [self closeAnimated:YES];
+    if (bid.length) MWOpenAppInWindow(bid);
+}
+
+@end
