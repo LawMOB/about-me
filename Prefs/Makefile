@@ -8,8 +8,8 @@ BUNDLE_NAME = MilkyWayRebornPrefs
 
 MilkyWayRebornPrefs_FILES = MWRootListController.m MWAppPickerController.m
 MilkyWayRebornPrefs_FRAMEWORKS = UIKit
-MilkyWayRebornPrefs_PRIVATE_FRAMEWORKS = Preferences
 MilkyWayRebornPrefs_INSTALL_PATH = /Library/PreferenceBundles
-MilkyWayRebornPrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+MilkyWayRebornPrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-arc-performSelector-leaks
+MilkyWayRebornPrefs_LDFLAGS += -undefined dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/bundle.mk
