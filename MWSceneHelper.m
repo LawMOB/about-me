@@ -1,4 +1,10 @@
 #import "MWSceneHelper.h"
+#import <signal.h>
+
+@interface FBSSystemService : NSObject
++ (instancetype)sharedService;
+- (void)terminateApplication:(NSString *)bundleID forReason:(long long)reason andReport:(BOOL)report withDescription:(NSString *)description;
+@end
 
 @implementation MWSceneHelper
 
@@ -139,7 +145,7 @@
     if (containerClass) {
         _UISceneLayerHostContainerView *container = nil;
         if ([containerClass instancesRespondToSelector:@selector(initWithScene:debugDescription:)])
-            container = [[containerClass alloc] initWithScene:scene debugDescription:@"MilkyWayReborn"];
+            container = [[containerClass alloc] initWithScene:scene debugDescription:@"MiniStage"];
         else if ([containerClass instancesRespondToSelector:@selector(initWithScene:)])
             container = [[containerClass alloc] initWithScene:scene];
         if (container) {
@@ -193,7 +199,7 @@
                 [scene updateSettings:mutableSettings withTransitionContext:nil completion:nil];
         }
     } @catch (NSException *e) {
-        NSLog(@"[MilkyWayReborn] setSceneForeground exception: %@", e);
+        NSLog(@"[MiniStage] setSceneForeground exception: %@", e);
     }
 }
 
@@ -205,6 +211,70 @@
 + (void)sleepScene:(NSString *)identifier {
     FBScene *scene = [self getFBScene:identifier];
     [self setSceneForeground:scene foreground:NO];
+}
+
+#pragma mark - Terminate app
+
+static int mw_pidForApp(id app) {
+    if (!app) return 0;
+    int pid = 0;
+    @try {
+        if ([app respondsToSelector:@selector(pid)]) {
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[app methodSignatureForSelector:@selector(pid)]];
+            [inv setSelector:@selector(pid)]; [inv setTarget:app]; [inv invoke];
+            [inv getReturnValue:&pid];
+        }
+        if (pid <= 0 && [app respondsToSelector:@selector(processState)]) {
+            id ps = [app processState];
+            if (ps && [ps respondsToSelector:@selector(pid)]) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[ps methodSignatureForSelector:@selector(pid)]];
+                [inv setSelector:@selector(pid)]; [inv setTarget:ps]; [inv invoke];
+                [inv getReturnValue:&pid];
+            }
+        }
+    } @catch (NSException *e) {}
+    return pid;
+}
+
++ (void)terminateApp:(NSString *)bundleID {
+    if (!bundleID.length || [bundleID isEqualToString:@"com.apple.springboard"]) return;
+
+    Class ctrl = NSClassFromString(@"SBApplicationController");
+    id app = ctrl ? [[ctrl sharedInstance] applicationWithBundleIdentifier:bundleID] : nil;
+
+    // never kill the app the user is looking at right now
+    @try {
+        SEL frontSel = NSSelectorFromString(@"_accessibilityFrontMostApplication");
+        UIApplication *sb = [UIApplication sharedApplication];
+        if ([sb respondsToSelector:frontSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            id front = [sb performSelector:frontSel];
+#pragma clang diagnostic pop
+            if (front && [[front valueForKey:@"bundleIdentifier"] isEqualToString:bundleID]) return;
+        }
+    } @catch (NSException *e) {}
+
+    int pid = mw_pidForApp(app);
+
+    @try {
+        Class svc = NSClassFromString(@"FBSSystemService");
+        if (svc && [svc respondsToSelector:@selector(sharedService)]) {
+            [[svc sharedService] terminateApplication:bundleID forReason:1 andReport:NO withDescription:@"MiniStage window closed"];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[MiniStage] terminateApplication exception: %@", e);
+    }
+
+    // Fallback: if the app is still alive a moment later, kill the process directly.
+    if (pid > 1) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            id again = ctrl ? [[ctrl sharedInstance] applicationWithBundleIdentifier:bundleID] : nil;
+            id ps = [again respondsToSelector:@selector(processState)] ? [again processState] : nil;
+            BOOL running = ps && [ps respondsToSelector:@selector(isRunning)] && [ps isRunning];
+            if (running && mw_pidForApp(again) == pid) kill(pid, SIGKILL);
+        });
+    }
 }
 
 #pragma mark - Keep-alive timer (Aerial approach)
@@ -226,7 +296,7 @@ static NSMutableDictionary *_keepAliveTimers = nil;
     });
     dispatch_resume(timer);
     _keepAliveTimers[bundleID] = timer;
-    NSLog(@"[MilkyWayReborn] Keep-alive timer started for %@", bundleID);
+    NSLog(@"[MiniStage] Keep-alive timer started for %@", bundleID);
 }
 
 + (void)stopKeepAliveForBundleID:(NSString *)bundleID {
@@ -235,7 +305,7 @@ static NSMutableDictionary *_keepAliveTimers = nil;
     if (timer) {
         dispatch_source_cancel(timer);
         [_keepAliveTimers removeObjectForKey:bundleID];
-        NSLog(@"[MilkyWayReborn] Keep-alive timer stopped for %@", bundleID);
+        NSLog(@"[MiniStage] Keep-alive timer stopped for %@", bundleID);
     }
 }
 
