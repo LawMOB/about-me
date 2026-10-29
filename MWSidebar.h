@@ -18,5 +18,6 @@ extern void MWOpenAppInWindow(NSString *bundleID);
 - (void)reloadFromPrefs;      // enabled / side / position changed in Settings
 - (void)raise;                // keep above windows and dock
 - (void)hostBoundsDidChange;
+- (CGPoint)minimizeAnchor;     // host coordinates; minimized windows shrink toward / grow from here
 
 @end
