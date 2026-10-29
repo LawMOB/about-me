@@ -1,5 +1,7 @@
 #import "MWHeaders.h"
 
+@class MWWindowView;
+
 @interface MWPassthroughView : UIView
 @end
 
@@ -15,6 +17,7 @@
 + (void)notifyUpdateLayers;
 
 + (UIView *)hostView;
++ (MWWindowView *)windowViewForBundleID:(NSString *)bundleID;
 + (void)notifyHostBoundsChanged;
 
 - (instancetype)initWithNoRotation;
