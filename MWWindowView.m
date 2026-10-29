@@ -59,13 +59,13 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 // scaled down uniformly (not cropped), so buttons/tab bars never get cut off.
 #define MW_MIN_LOGICAL_W    320.0
 #define MW_MIN_LOGICAL_H    320.0
-// Window stretched wider than tall ("PiP box" shape): the app is laid out like an iPad held in
+// Window square-ish or wider than tall ("PiP box" shape): the app is laid out like an iPad held in
 // landscape (>= 1024 x 768 pt) and the whole thing is scaled down uniformly, so nothing is cropped.
 // Hysteresis stops the layout from flapping between the two profiles around a square window.
 #define MW_PAD_LOGICAL_W    1024.0
 #define MW_PAD_LOGICAL_H    768.0
-#define MW_PAD_ENTER_ASPECT 1.12     // window w/h above this -> iPad landscape profile
-#define MW_PAD_EXIT_ASPECT  0.96     // window w/h below this -> back to the phone/portrait profile
+#define MW_PAD_ENTER_ASPECT 0.90     // window w/h above this (i.e. already square-ish) -> iPad landscape profile
+#define MW_PAD_EXIT_ASPECT  0.75     // window w/h below this (clearly tall) -> back to the phone/portrait profile
 
 // ---- Resize handles (invisible, touch friendly) ---------------------------------------------
 #define MW_EDGE_OUT         12.0     // grab area outside the window
