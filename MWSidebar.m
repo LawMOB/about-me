@@ -4,16 +4,63 @@
 #import "MWPassthroughWindow.h"
 #import <QuartzCore/QuartzCore.h>
 
-#define MW_ZONE_W        30.0     // touch area on the screen edge
-#define MW_ZONE_H        150.0
-#define MW_HANDLE_W      5.0      // visible line
-#define MW_HANDLE_H      78.0
-#define MW_PANEL_W       68.0
-#define MW_ITEM          48.0
-#define MW_ITEM_GAP      12.0
-#define MW_PANEL_PAD     10.0
+// Touch area on the screen edge (bigger than the visible line so it is easy to grab; not scaled)
+#define MW_ZONE_W        44.0
+#define MW_ZONE_H        200.0
+
+// Everything below follows the "Sidebar size" / "Line size" sliders in Settings
+static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
+#define MW_HANDLE_W      MAX(2.0, 5.0 * [MWPrefs sidebarLineScale])     // visible line
+#define MW_HANDLE_H      MAX(20.0, 78.0 * [MWPrefs sidebarLineScale])
+#define MW_PANEL_W       MWPS(68.0)
+#define MW_ITEM          MWPS(48.0)
+#define MW_ITEM_GAP      MWPS(12.0)
+#define MW_PANEL_PAD     MWPS(10.0)
 #define MW_PANEL_MARGIN  8.0
-#define MW_SECTION_GAP   10.0
+#define MW_SECTION_GAP   MWPS(10.0)
+
+// Edge zone: reacts immediately to an inward swipe (no gesture-recognizer delay) or a tap.
+@interface MWSidebarZone : UIView
+@property (nonatomic, assign) BOOL inwardIsPositive;     // YES when the sidebar is on the left edge
+@property (nonatomic, copy) void (^onSwipe)(void);
+@property (nonatomic, copy) void (^onTap)(void);
+@end
+
+@implementation MWSidebarZone {
+    CGPoint _start;
+    BOOL _fired;
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _start = [[touches anyObject] locationInView:self.superview];
+    _fired = NO;
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_fired) return;
+    CGPoint p = [[touches anyObject] locationInView:self.superview];
+    CGFloat dx = p.x - _start.x;
+    CGFloat inward = self.inwardIsPositive ? dx : -dx;
+    if (inward > 8.0) {
+        _fired = YES;
+        if (self.onSwipe) self.onSwipe();
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_fired) return;
+    CGPoint p = [[touches anyObject] locationInView:self.superview];
+    if (hypot(p.x - _start.x, p.y - _start.y) < 10.0 && self.onTap) self.onTap();
+}
+@end
+
+// Full-screen catcher behind the open panel: any touch outside the panel closes it.
+@interface MWSidebarBackdrop : UIView
+@property (nonatomic, copy) void (^onTouch)(void);
+@end
+
+@implementation MWSidebarBackdrop
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (self.onTouch) self.onTouch();
+}
+@end
 
 @interface MWSidebarButton : UIButton
 @property (nonatomic, copy) NSString *bundleID;
@@ -27,13 +74,12 @@
 @end
 
 @implementation MWSidebar {
-    UIView *_backdrop;                 // catches taps outside the panel while it is open
-    UIView *_zone;                     // invisible touch area on the edge
+    MWSidebarBackdrop *_backdrop;      // catches touches outside the panel while it is open
+    MWSidebarZone *_zone;              // invisible touch area on the edge
     UIView *_handle;                   // the visible line
     UIVisualEffectView *_panel;
     UIScrollView *_scroll;
     BOOL _opened;
-    BOOL _panFired;
     CGFloat _panelHeight;
 }
 
@@ -51,23 +97,24 @@
     self.backgroundColor = [UIColor clearColor];
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-    _backdrop = [[UIView alloc] init];
+    __weak MWSidebar *weakSelf = self;
+
+    _backdrop = [[MWSidebarBackdrop alloc] init];
     _backdrop.backgroundColor = [UIColor clearColor];
     _backdrop.hidden = YES;
     _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [_backdrop addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(backdropTapped)]];
+    _backdrop.onTouch = ^{ [weakSelf closeAnimated:YES]; };
     [self addSubview:_backdrop];
 
-    _zone = [[UIView alloc] init];
+    _zone = [[MWSidebarZone alloc] init];
     _zone.backgroundColor = [UIColor clearColor];
-    [_zone addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(zonePan:)]];
-    [_zone addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(zoneTap)]];
+    _zone.onSwipe = ^{ [weakSelf openAnimated:YES]; };
+    _zone.onTap = ^{ [weakSelf openAnimated:YES]; };
     [self addSubview:_zone];
 
     _handle = [[UIView alloc] init];
     _handle.userInteractionEnabled = NO;
     _handle.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.6];
-    _handle.layer.cornerRadius = MW_HANDLE_W / 2.0;
     _handle.layer.shadowColor = [UIColor blackColor].CGColor;
     _handle.layer.shadowOpacity = 0.35;
     _handle.layer.shadowRadius = 2;
@@ -76,7 +123,7 @@
 
     _panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
     _panel.clipsToBounds = YES;
-    _panel.layer.cornerRadius = 24;
+    _panel.layer.cornerRadius = 24;   // re-scaled in layoutSubviews
     _panel.layer.cornerCurve = kCACornerCurveContinuous;
     _panel.layer.borderWidth = 0.5;
     _panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
@@ -126,6 +173,7 @@
     if (!enabled) [self closeAnimated:NO];
     else if (_opened) [self mw_rebuildItems];
     [self setNeedsLayout];
+    [self layoutIfNeeded];
 }
 
 #pragma mark - Layout
@@ -161,8 +209,11 @@
     _backdrop.frame = self.bounds;
     _zone.frame = [self mw_zoneFrame];
     BOOL left = [self mw_onLeft];
-    _handle.frame = CGRectMake(left ? 2.0 : MW_ZONE_W - MW_HANDLE_W - 2.0,
-                               (MW_ZONE_H - MW_HANDLE_H) / 2.0, MW_HANDLE_W, MW_HANDLE_H);
+    _zone.inwardIsPositive = left;
+    CGFloat hw = MW_HANDLE_W, hh = MW_HANDLE_H;
+    _handle.frame = CGRectMake(left ? 2.0 : MW_ZONE_W - hw - 2.0, (MW_ZONE_H - hh) / 2.0, hw, hh);
+    _handle.layer.cornerRadius = hw / 2.0;
+    _panel.layer.cornerRadius = MWPS(24.0);
 
     if (_opened) {
         _panel.frame = [self mw_openPanelFrame];
@@ -231,7 +282,7 @@
     addApps(favs);
     if (favs.count && recents.count) {
         y += MW_SECTION_GAP / 2.0 - MW_ITEM_GAP / 2.0 + 2.0;
-        UIView *line = [[UIView alloc] initWithFrame:CGRectMake(16, y, MW_PANEL_W - 32, 1.0 / MAX([UIScreen mainScreen].scale, 1.0))];
+        UIView *line = [[UIView alloc] initWithFrame:CGRectMake(MWPS(16.0), y, MW_PANEL_W - MWPS(32.0), 1.0 / MAX([UIScreen mainScreen].scale, 1.0))];
         line.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.5];
         [_scroll addSubview:line];
         y += MW_SECTION_GAP;
@@ -302,26 +353,6 @@
 }
 
 #pragma mark - Actions
-
-- (void)zonePan:(UIPanGestureRecognizer *)g {
-    if (g.state == UIGestureRecognizerStateBegan) _panFired = NO;
-    if (g.state != UIGestureRecognizerStateChanged || _panFired) return;
-
-    CGFloat tx = [g translationInView:self].x;
-    BOOL inward = [self mw_onLeft] ? (tx > 16.0) : (tx < -16.0);
-    if (inward) {
-        _panFired = YES;
-        [self openAnimated:YES];
-    }
-}
-
-- (void)zoneTap {
-    if (_opened) [self closeAnimated:YES]; else [self openAnimated:YES];
-}
-
-- (void)backdropTapped {
-    [self closeAnimated:YES];
-}
 
 - (void)appTapped:(MWSidebarButton *)button {
     NSString *bid = button.bundleID;
