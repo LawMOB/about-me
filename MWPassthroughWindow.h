@@ -19,6 +19,7 @@
 + (UIView *)hostView;
 + (MWWindowView *)windowViewForBundleID:(NSString *)bundleID;
 + (void)notifyHostBoundsChanged;
++ (NSArray<NSString *> *)minimizedBundleIDs;   // apps whose window is currently minimized
 
 - (instancetype)initWithNoRotation;
 
