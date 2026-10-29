@@ -59,6 +59,13 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 // scaled down uniformly (not cropped), so buttons/tab bars never get cut off.
 #define MW_MIN_LOGICAL_W    320.0
 #define MW_MIN_LOGICAL_H    320.0
+// Window stretched wider than tall ("PiP box" shape): the app is laid out like an iPad held in
+// landscape (>= 1024 x 768 pt) and the whole thing is scaled down uniformly, so nothing is cropped.
+// Hysteresis stops the layout from flapping between the two profiles around a square window.
+#define MW_PAD_LOGICAL_W    1024.0
+#define MW_PAD_LOGICAL_H    768.0
+#define MW_PAD_ENTER_ASPECT 1.12     // window w/h above this -> iPad landscape profile
+#define MW_PAD_EXIT_ASPECT  0.96     // window w/h below this -> back to the phone/portrait profile
 
 // ---- Resize handles (invisible, touch friendly) ---------------------------------------------
 #define MW_EDGE_OUT         12.0     // grab area outside the window
@@ -120,6 +127,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) BOOL responsive;          // scene follows window size (app relayouts)
 @property (nonatomic) BOOL stretchToFill;       // scaled modes: YES = fill the window, NO = aspect-fit
 @property (nonatomic) CGSize sceneSize;         // last size committed to the scene (app orientation space)
+@property (nonatomic) BOOL padProfile;          // currently using the iPad-landscape layout profile
 @property (nonatomic) BOOL liveResizing;
 @property (nonatomic) BOOL commitScheduled;
 
@@ -304,7 +312,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 - (void)mw_resolveMode {
     MWWindowMode mode = [MWPrefs windowMode];
     BOOL responsive = NO;
-    BOOL stretch = (mode != MWWindowModeFit);
+    // Only the explicit "Stretch" setting distorts; Auto falls back to aspect-fit so apps that cannot
+    // relayout are always shown completely (black bars instead of cropped / squashed content).
+    BOOL stretch = (mode == MWWindowModeStretch);
 
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
     id override = self.bundleIdentifier ? prefs[self.bundleIdentifier] : nil;
@@ -565,9 +575,18 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     if (self.responsive) {
         if (commit || self.sceneSize.width < 1 || self.sceneSize.height < 1) {
-            CGSize appArea = portraitLike ? area : CGSizeMake(area.height, area.width);
-            CGFloat s = MIN(1.0, MIN(appArea.width / MW_MIN_LOGICAL_W, appArea.height / MW_MIN_LOGICAL_H));
-            CGSize logical = CGSizeMake(round(appArea.width / s), round(appArea.height / s));
+            // Pick the profile from the window's visible shape (with hysteresis)
+            CGFloat aspect = area.width / area.height;
+            if (!self.padProfile && aspect >= MW_PAD_ENTER_ASPECT) self.padProfile = YES;
+            else if (self.padProfile && aspect <= MW_PAD_EXIT_ASPECT) self.padProfile = NO;
+
+            // Visible logical size: window area / s, so the shape always equals the window's shape
+            CGFloat minW = self.padProfile ? MW_PAD_LOGICAL_W : MW_MIN_LOGICAL_W;
+            CGFloat minH = self.padProfile ? MW_PAD_LOGICAL_H : MW_MIN_LOGICAL_H;
+            CGFloat s = MIN(1.0, MIN(area.width / minW, area.height / minH));
+            CGSize visual = CGSizeMake(round(area.width / s), round(area.height / s));
+            // The scene frame lives in the app's orientation space
+            CGSize logical = portraitLike ? visual : CGSizeMake(visual.height, visual.width);
             if (fabs(logical.width - self.sceneSize.width) > 0.5 ||
                 fabs(logical.height - self.sceneSize.height) > 0.5) {
                 self.sceneSize = logical;
@@ -585,7 +604,13 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     CGFloat sx, sy;
     CGPoint pos = CGPointZero;
-    if (self.responsive || self.stretchToFill) {
+    if (self.responsive && !self.liveResizing) {
+        // Settled: uniform scale, centered -> never distorted, never cropped (the scene shape matches
+        // the window to within rounding, so there are no visible bars).
+        sx = sy = MIN(area.width / viewSize.width, area.height / viewSize.height);
+        pos = CGPointMake(round((area.width - viewSize.width * sx) / 2.0), round((area.height - viewSize.height * sy) / 2.0));
+    } else if (self.responsive || self.stretchToFill) {
+        // Finger down: stretch the previous frame so the drag stays smooth until the next commit
         sx = area.width / viewSize.width;
         sy = area.height / viewSize.height;
     } else {
@@ -697,7 +722,6 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     UIView *host = self.superview;
     if (!host) return;
     [host bringSubviewToFront:self];
-    [[MWDock sharedDock] raise];
     [[MWSidebar sharedSidebar] raise];
 }
 
@@ -744,11 +768,6 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 - (void)didMoveToSuperview {
     [super didMoveToSuperview];
     if (self.superview) self.lastHostSize = self.superview.bounds.size;
-}
-
-- (void)willMoveToSuperview:(UIView *)newSuperview {
-    [super willMoveToSuperview:newSuperview];
-    if (!newSuperview && self.isMinimized) [[MWDock sharedDock] removeWindow:self];
 }
 
 #pragma mark - Host changes (rotation etc.)
@@ -943,7 +962,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     }
 }
 
-#pragma mark - Minimize (yellow button): fade out into the dock
+#pragma mark - Minimize (yellow button): shrink toward the sidebar (restore from the sidebar)
 
 - (void)minButtonAction:(id)sender {
     [self minimizeAnimated:YES];
@@ -961,7 +980,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     self.isMinimized = YES;
     self.isOpen = NO;
 
-    CGPoint target = [[MWDock sharedDock] addWindow:self];
+    CGPoint target = [[MWSidebar sharedSidebar] minimizeAnchor];   // no dock icon any more
     CGAffineTransform t = [self mw_dockTransformToward:target];
 
     void (^finish)(BOOL) = ^(BOOL finished) {
@@ -987,12 +1006,10 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 - (void)restoreAnimated:(BOOL)animated {
     if (!self.isMinimized || self.closing) return;
 
-    MWDock *dock = [MWDock sharedDock];
-    CGPoint from = [dock centerForWindow:self];
+    CGPoint from = [[MWSidebar sharedSidebar] minimizeAnchor];
 
     self.isMinimized = NO;
     self.isOpen = YES;
-    [dock removeWindow:self];
 
     self.hidden = NO;
     [self mw_bringToFront];
@@ -1061,8 +1078,6 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     [[MWBackgrounderManager sharedInstance] setForeground:self.bundleIdentifier enabled:NO];
     [MWSceneHelper sleepScene:self.bundleIdentifier];
     [MWPassthroughWindow removeWindowedId:self.bundleIdentifier];
-
-    [[MWDock sharedDock] removeWindow:self];
 
     [self.keyboardHostView removeFromSuperview];
     self.keyboardHostView = nil;
