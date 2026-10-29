@@ -1,3 +1,5 @@
+#import <mach/mach.h>
+#import <sys/signal.h>
 #import "MWHeaders.h"
 #import "MWWindowView.h"
 #import "MWPassthroughWindow.h"
@@ -156,8 +158,6 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
         MW_LOG(@"Container created: %@", container);
 
         if (container) {
-            // iOS 26: container auto-builds layers in init via _rebuildLayersForReason:
-            // iOS 15-16: need manual layer setup
             id containerScene = [container scene];
             if (containerScene && [containerScene respondsToSelector:@selector(layerManager)]) {
                 id layerManager = [containerScene layerManager];
@@ -196,16 +196,15 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 
         UIView *targetView = [MWPassthroughWindow hostView] ?: (UIView *)hostWindow;
         [targetView addSubview:windowView];
-        [windowView mw_presentAnimated];   // macOS-style open: cascade placement + fade/scale in
+        [windowView mw_presentAnimated];
         [MWPassthroughWindow addWindowedId:bundleID];
 
-        // Start keep-alive timer (Aerial approach - proactively push foreground state)
+        // Start keep-alive timer
         [MWSceneHelper startKeepAliveForBundleID:bundleID];
 
         MW_LOG(@"Window created successfully for %@", bundleID);
 
         // Acquire RBSAssertion to prevent kernel-level process suspension
-        // (Bakgrunnur-style: RBSLegacyAttribute + BKSProcessAssertionPreventTaskSuspend)
         @try {
             Class sbAppCtrl2 = NSClassFromString(@"SBApplicationController");
             SBApplication *theApp = [[sbAppCtrl2 sharedInstance] applicationWithBundleIdentifier:bundleID];
@@ -233,26 +232,24 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
                 Class rbsAssertionClass = NSClassFromString(@"RBSAssertion");
 
                 if (rbsTargetClass && rbsLegacyAttrClass && rbsAssertionClass) {
-                    RBSTarget *target = [rbsTargetClass targetWithPid:pid];
+                    id target = ((id (*)(id, SEL, int))objc_msgSend)(rbsTargetClass, @selector(targetWithPid:), pid);
                     NSUInteger flags = BKSProcessAssertionPreventTaskSuspend |
                                        BKSProcessAssertionPreventTaskThrottleDown |
                                        BKSProcessAssertionWantsForegroundResourcePriority |
                                        BKSProcessAssertionPreventThrottleDownUI;
-                    RBSLegacyAttribute *attr = [rbsLegacyAttrClass attributeWithReason:BKSProcessAssertionReasonBackgroundUI flags:flags];
-                    RBSAssertion *assertion = [[rbsAssertionClass alloc] initWithExplanation:@"MilkyWayReborn keeping app alive"
+                    id attr = ((id (*)(id, SEL, unsigned int, NSUInteger))objc_msgSend)(rbsLegacyAttrClass, @selector(attributeWithReason:flags:), BKSProcessAssertionReasonBackgroundUI, flags);
+                    id assertion = [[rbsAssertionClass alloc] initWithExplanation:@"MilkyWayReborn keeping app alive"
                                                                                      target:target
                                                                                  attributes:@[attr]];
                     NSError *error = nil;
                     BOOL acquired = [assertion acquireWithError:&error];
                     if (acquired) {
                         windowView.processAssertion = assertion;
-                        // Also store in static dict to prevent ARC release
                         if (!_activeAssertions) _activeAssertions = [NSMutableDictionary new];
                         _activeAssertions[bundleID] = assertion;
                         MW_LOG(@"RBSAssertion acquired AND retained for PID %d: %@", pid, assertion);
 
                         // Resume the process using Mach task_resume
-                        // The process may already be suspended at kernel level
                         mach_port_t task = MACH_PORT_NULL;
                         kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
                         if (kr == KERN_SUCCESS && task != MACH_PORT_NULL) {
@@ -261,7 +258,6 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
                             mach_port_deallocate(mach_task_self(), task);
                         } else {
                             MW_LOG(@"task_for_pid(%d) failed: %d", pid, kr);
-                            // Fallback: use SIGCONT
                             kill(pid, SIGCONT);
                             MW_LOG(@"Sent SIGCONT to %d", pid);
                         }
@@ -288,10 +284,10 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 
 // ============================================================
-#pragma mark - Open in window (shared by the sidebar and the icon shortcut) + recents
+#pragma mark - Open in window + recents
 // ============================================================
 
-static NSMutableArray<NSString *> *_mruBundleIDs = nil;     // apps recently opened in a window
+static NSMutableArray<NSString *> *_mruBundleIDs = nil;
 
 static void mw_recordMRU(NSString *bundleID) {
     if (!bundleID.length) return;
@@ -304,7 +300,6 @@ static void mw_recordMRU(NSString *bundleID) {
 NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
 
-    // 1) SpringBoard's own recent apps (what the app switcher shows)
     @try {
         Class swCls = NSClassFromString(@"SBMainSwitcherViewController");
         id switcher = (swCls && [swCls respondsToSelector:@selector(sharedInstance)]) ? [swCls sharedInstance] : nil;
@@ -313,7 +308,10 @@ NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
             for (NSString *name in @[@"recentAppLayouts", @"_recentAppLayouts"]) {
                 SEL sel = NSSelectorFromString(name);
                 if ([switcher respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
                     layouts = [switcher performSelector:sel];
+#pragma clang diagnostic pop
                     break;
                 }
             }
@@ -330,7 +328,6 @@ NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
         MW_LOG(@"MWRecentBundleIDs exception: %@", e);
     }
 
-    // 2) apps recently opened in a window (also the fallback if the switcher list isn't reachable)
     for (NSString *bid in _mruBundleIDs) {
         if (![out containsObject:bid]) [out addObject:bid];
         if (out.count >= limit) break;
@@ -338,7 +335,6 @@ NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
     return out;
 }
 
-// Launches the app (suspended, so it doesn't take over the screen), waits for its scene, then windows it.
 static void mw_launchAndWindow(NSString *bundleID) {
     static NSMutableSet<NSString *> *pending = nil;
     if (!pending) pending = [NSMutableSet set];
@@ -382,7 +378,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
     if (!bundleID.length) return;
 
     MWWindowView *existing = [MWPassthroughWindow windowViewForBundleID:bundleID];
-    if (existing) {                                       // already windowed: just bring it back
+    if (existing) {
         if (existing.isMinimized) [existing restoreAnimated:YES];
         else [existing mw_bringToFront];
         return;
@@ -435,13 +431,13 @@ void MWOpenAppInWindow(NSString *bundleID) {
     window.hidden = NO;
     MW_LOG(@"Passthrough window created");
 
-    [MWPrefs start];                                   // live updates from Settings
-    [[MWSidebar sharedSidebar] attachIfNeeded];        // edge sidebar (favorites / recent apps)
+    [MWPrefs start];
+    [[MWSidebar sharedSidebar] attachIfNeeded];
 }
 %end
 
 // ============================================================
-#pragma mark - SBAppLayout: Add helper accessors (legacy compat)
+#pragma mark - SBAppLayout: Add helper accessors
 // ============================================================
 
 %hook SBAppLayout
@@ -463,7 +459,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
 // ============================================================
 #pragma mark - App Switcher: Long press to window
-// Hook SBFluidSwitcherItemContainer which HAS appLayout on iOS 26
 // ============================================================
 
 %hook SBFluidSwitcherItemContainer
@@ -507,7 +502,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
     mw_createWindowForApp(bundleID, sceneID);
 
-    // Dismiss switcher
     Class mainSwitcher = NSClassFromString(@"SBMainSwitcherViewController");
     if (mainSwitcher) {
         id switcher = [mainSwitcher sharedInstance];
@@ -521,7 +515,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
 }
 %end
 
-// Also hook SBAppSwitcherPageView as fallback for older iOS
 %hook SBAppSwitcherPageView
 - (id)initWithFrame:(CGRect)frame {
     id orig = %orig;
@@ -539,7 +532,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
     MW_LOG(@"Long press detected on SBAppSwitcherPageView");
 
-    // Walk superview chain to find container with appLayout
     id appLayout = mw_findAppLayout((UIView *)self);
     MW_LOG(@"appLayout from superview walk: %@", appLayout);
     if (!appLayout) return;
@@ -570,15 +562,13 @@ void MWOpenAppInWindow(NSString *bundleID) {
 %end
 
 // ============================================================
-#pragma mark - FBScene: Force foreground for managed scenes
+#pragma mark - FBScene: Force foreground
 // ============================================================
 
 %hook FBScene
 - (void)updateSettings:(id)settings withTransitionContext:(id)ctx completion:(id)completion {
     MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
     if ([mgr shouldKeepForeground:self]) {
-        // ALWAYS let the update through but force foreground=YES
-        // Blocking updates prevents RunningBoard from keeping the process alive
         @try {
             id mutableSettings = [settings mutableCopy];
             if (mutableSettings && [mutableSettings respondsToSelector:@selector(setForeground:)]) {
@@ -593,11 +583,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 %end
 
 // ============================================================
-#pragma mark - UIMutableApplicationSceneSettings: Force foreground
-// Original MilkyWayCore hooks updateSettings:withTransitionContext:completion:
-// on BOTH FBScene AND UIMutableApplicationSceneSettings with the SAME logic:
-// get _identifier, check foreground arrays, set _foreground=YES on settings.
-// On iOS 26, UIMASS uses setDeactivationReasons: separately, so we hook both.
+#pragma mark - UIMutableApplicationSceneSettings
 // ============================================================
 
 %hook UIMutableApplicationSceneSettings
@@ -605,9 +591,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
     if (reasons != 0) {
         MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
 
-        // Try to find identifier on self
         NSString *identifier = nil;
-        // Try common ivar names
         for (NSString *name in @[@"_identifier", @"_sceneIdentifier", @"_bundleIdentifier"]) {
             identifier = MW_GetIvar(self, [name UTF8String]);
             if (identifier) break;
@@ -615,28 +599,20 @@ void MWOpenAppInWindow(NSString *bundleID) {
         if (!identifier && [self respondsToSelector:@selector(identifier)])
             identifier = [(id)self identifier];
 
-        MW_LOG(@"setDeactivationReasons:%llu on %@ | identifier: %@ | managed BIDs: %@ | managed SIDs: %@",
-               reasons, NSStringFromClass(object_getClass(self)),
-               identifier ?: @"(nil)",
-               mgr.foregroundBundleIDs, mgr.foregroundSceneIDs);
-
         if (identifier) {
             for (NSString *bid in mgr.foregroundBundleIDs) {
                 if ([identifier containsString:bid]) {
-                    MW_LOG(@"  BLOCKED deactivation (matched bundleID %@)", bid);
                     %orig(0);
                     return;
                 }
             }
             for (NSString *sid in mgr.foregroundSceneIDs) {
                 if ([sid isEqualToString:identifier]) {
-                    MW_LOG(@"  BLOCKED deactivation (matched sceneID %@)", sid);
                     %orig(0);
                     return;
                 }
             }
         } else if ([mgr.foregroundBundleIDs count] > 0) {
-            MW_LOG(@"  BLOCKED deactivation (no identifier, but managed apps exist)");
             %orig(0);
             return;
         }
@@ -646,9 +622,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 %end
 
 // ============================================================
-#pragma mark - SBApplication: Clean up on exit (matching original)
-// Original MilkyWayCore: removes bundleID from arrays, then calls original.
-// Does NOT block exit - just cleans up tracked state.
+#pragma mark - SBApplication: Clean up on exit
 // ============================================================
 
 %hook SBApplication
@@ -659,7 +633,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
         if (bid) {
             [mgr setForeground:bid enabled:NO];
             [MWPassthroughWindow removeWindowedId:bid];
-            // Clean up RBS assertion
             id assertion = _activeAssertions[bid];
             if (assertion && [assertion respondsToSelector:@selector(invalidate)])
                 [assertion invalidate];
@@ -671,17 +644,12 @@ void MWOpenAppInWindow(NSString *bundleID) {
 %end
 
 // ============================================================
-#pragma mark - _UISceneHostingActivationStateHostComponent:
-// This is the THIRD system that controls scene rendering on iOS 26.
-// It uses _foregroundAssertionCount to decide if a scene should render.
-// Even if FBScene.foreground=YES and deactivationReasons=0,
-// this component can independently stop rendering if assertion count is 0.
+#pragma mark - _UISceneHostingActivationStateHostComponent
 // ============================================================
 
 %hook _UISceneHostingActivationStateHostComponent
 - (void)setForeground:(BOOL)fg {
     if (!fg) {
-        // Check if any managed apps should stay foreground
         MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
         if ([mgr.foregroundBundleIDs count] > 0 || [mgr.foregroundSceneIDs count] > 0) {
             @try {
@@ -691,12 +659,11 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
                 NSString *sceneId = nil;
                 if (hostScene) {
-                    if ([hostScene respondsToSelector:@selector(persistentIdentifier)])
+                    if ([hostScene respondsToSelector:@selector(persistentIdentifier)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
                         sceneId = [hostScene performSelector:@selector(persistentIdentifier)];
-                    if (!sceneId && [hostScene respondsToSelector:@selector(identityToken)]) {
-                        id token = [hostScene performSelector:@selector(identityToken)];
-                        if ([token respondsToSelector:@selector(identifier)])
-                            sceneId = [token performSelector:@selector(identifier)];
+#pragma clang diagnostic pop
                     }
                 }
 
@@ -722,7 +689,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 %end
 
 // ============================================================
-#pragma mark - FBSceneLayerManager: Notify on layer changes
+#pragma mark - FBSceneLayerManager
 // ============================================================
 
 %hook FBSceneLayerManager
@@ -751,23 +718,30 @@ void MWOpenAppInWindow(NSString *bundleID) {
     Class shortcutClass = NSClassFromString(@"SBSApplicationShortcutItem");
     if (!shortcutClass) return orig;
 
-    SBSApplicationShortcutItem *item = [[shortcutClass alloc] init];
-    item.localizedTitle = @"Open in Window";
-    item.bundleIdentifierToLaunch = appID;
-    item.type = @"com.milkyway.reborn.openwindow";
+    id item = [[shortcutClass alloc] init];
+    if ([item respondsToSelector:@selector(setLocalizedTitle:)])
+        [item performSelector:@selector(setLocalizedTitle:) withObject:@"Open in Window"];
+    if ([item respondsToSelector:@selector(setBundleIdentifierToLaunch:)])
+        [item performSelector:@selector(setBundleIdentifierToLaunch:) withObject:appID];
+    if ([item respondsToSelector:@selector(setType:)])
+        [item performSelector:@selector(setType:) withObject:@"com.milkyway.reborn.openwindow"];
 
     if (!orig) return @[item];
     return [orig arrayByAddingObject:item];
 }
 
-+ (void)activateShortcut:(SBSApplicationShortcutItem *)item withBundleIdentifier:(NSString *)bundleID forIconView:(id)iconView {
-    if (![[item type] isEqualToString:@"com.milkyway.reborn.openwindow"]) {
++ (void)activateShortcut:(id)item withBundleIdentifier:(NSString *)bundleID forIconView:(id)iconView {
+    NSString *type = nil;
+    if ([item respondsToSelector:@selector(type)]) {
+        type = [item performSelector:@selector(type)];
+    }
+
+    if (![type isEqualToString:@"com.milkyway.reborn.openwindow"]) {
         %orig;
         return;
     }
 
     MW_LOG(@"Open in Window shortcut for %@", bundleID);
-
     MWOpenAppInWindow(bundleID);
 }
 %end
