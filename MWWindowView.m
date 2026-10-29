@@ -10,9 +10,9 @@
 // Per-app override (optional): { "<bundle id>" = true; }  -> responsive (scene is resized to the window)
 //                              { "<bundle id>" = false; } -> scaled (stretch/fit, see Settings)
 // Without an entry the global "Window content mode" from Settings decides (see MWPrefs.h).
-#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
+#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.ministage.scalemode.plist"
 // Remembered window frame per app (so re-opening an app restores its size/position)
-#define FRAMES_PLIST     @"/var/mobile/Library/Preferences/com.milkyway.reborn.windowframes.plist"
+#define FRAMES_PLIST     @"/var/mobile/Library/Preferences/com.ministage.windowframes.plist"
 
 static NSMutableDictionary *MWFrameStore(void) {
     static NSMutableDictionary *store = nil;
@@ -660,7 +660,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
         @try {
             hostView = [(id)self.contentView _createHostViewForLayer:layer];
         } @catch (NSException *e) {
-            NSLog(@"[MilkyWayReborn] _createHostViewForLayer failed: %@", e);
+            NSLog(@"[MiniStage] _createHostViewForLayer failed: %@", e);
         }
         if (!hostView) continue;
 
@@ -679,7 +679,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
                 [kbWindow addSubview:hostView];
                 self.keyboardHostView = hostView;
             } @catch (NSException *e) {
-                NSLog(@"[MilkyWayReborn] keyboard host view rejected: %@", e);
+                NSLog(@"[MiniStage] keyboard host view rejected: %@", e);
                 [hostView removeFromSuperview];
             }
         } else {
@@ -1054,11 +1054,12 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
         [self updateContentViewFrame:CGRectMake(0, 0, portrait ? shortSide : longSide, portrait ? longSide : shortSide)];
     }
 
+    // Stop forcing the app to stay "foreground". The bundle id has to be released too, otherwise the
+    // FBScene / deactivation hooks in Tweak.x keep the scene alive after the window is gone.
     NSString *sceneID = [self.scene identifier];
-    if (sceneID) {
-        [[MWBackgrounderManager sharedInstance] setForegroundSceneID:sceneID enabled:NO];
-        [MWSceneHelper sleepScene:self.bundleIdentifier];
-    }
+    if (sceneID) [[MWBackgrounderManager sharedInstance] setForegroundSceneID:sceneID enabled:NO];
+    [[MWBackgrounderManager sharedInstance] setForeground:self.bundleIdentifier enabled:NO];
+    [MWSceneHelper sleepScene:self.bundleIdentifier];
     [MWPassthroughWindow removeWindowedId:self.bundleIdentifier];
 
     [[MWDock sharedDock] removeWindow:self];
@@ -1073,6 +1074,15 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 
     [self.contentView removeFromSuperview];
     [self removeFromSuperview];
+
+    // Closing the window = closing the app, otherwise YouTube / TikTok / Instagram keep playing audio
+    // in the background.
+    if ([MWPrefs closeKillsApp] && ![MWPassthroughWindow windowViewForBundleID:self.bundleIdentifier]) {
+        NSString *bid = [self.bundleIdentifier copy];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [MWSceneHelper terminateApp:bid];
+        });
+    }
 }
 
 @end
