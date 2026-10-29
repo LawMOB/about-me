@@ -1,5 +1,6 @@
 #import <mach/mach.h>
 #import <sys/signal.h>
+#import <objc/message.h>
 #import "MWHeaders.h"
 #import "MWWindowView.h"
 #import "MWPassthroughWindow.h"
