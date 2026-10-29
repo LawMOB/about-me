@@ -10,8 +10,8 @@
 #import "MWSidebar.h"
 #import "MWPrefs.h"
 
-#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
-#define MW_LOG(fmt, ...) NSLog(@"[MilkyWayReborn] " fmt, ##__VA_ARGS__)
+#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.ministage.scalemode.plist"
+#define MW_LOG(fmt, ...) NSLog(@"[MiniStage] " fmt, ##__VA_ARGS__)
 
 // Static retention for RBSAssertions — prevents ARC from releasing them
 static NSMutableDictionary *_activeAssertions = nil;
@@ -113,7 +113,7 @@ static _UISceneLayerHostContainerView *mw_createSceneContainer(FBScene *scene) {
 
     // iOS 26+: initWithScene:debugDescription:
     if ([containerClass instancesRespondToSelector:@selector(initWithScene:debugDescription:)]) {
-        container = [[containerClass alloc] initWithScene:scene debugDescription:@"MilkyWayReborn"];
+        container = [[containerClass alloc] initWithScene:scene debugDescription:@"MiniStage"];
     }
     // iOS 15-18: initWithScene:
     else if ([containerClass instancesRespondToSelector:@selector(initWithScene:)]) {
@@ -239,7 +239,7 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
                                        BKSProcessAssertionWantsForegroundResourcePriority |
                                        BKSProcessAssertionPreventThrottleDownUI;
                     id attr = ((id (*)(id, SEL, unsigned int, NSUInteger))objc_msgSend)(rbsLegacyAttrClass, @selector(attributeWithReason:flags:), BKSProcessAssertionReasonBackgroundUI, flags);
-                    id assertion = [[rbsAssertionClass alloc] initWithExplanation:@"MilkyWayReborn keeping app alive"
+                    id assertion = [[rbsAssertionClass alloc] initWithExplanation:@"MiniStage keeping app alive"
                                                                                      target:target
                                                                                  attributes:@[attr]];
                     NSError *error = nil;
@@ -411,7 +411,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
 
-    MW_LOG(@"SpringBoard launched, setting up MilkyWay Reborn");
+    MW_LOG(@"SpringBoard launched, setting up MiniStage");
     [MWThemeManager sharedInstance];
 
     MWPassthroughWindow *window = [[MWPassthroughWindow alloc] init];
@@ -725,7 +725,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
     if ([item respondsToSelector:@selector(setBundleIdentifierToLaunch:)])
         [item performSelector:@selector(setBundleIdentifierToLaunch:) withObject:appID];
     if ([item respondsToSelector:@selector(setType:)])
-        [item performSelector:@selector(setType:) withObject:@"com.milkyway.reborn.openwindow"];
+        [item performSelector:@selector(setType:) withObject:@"com.ministage.openwindow"];
 
     if (!orig) return @[item];
     return [orig arrayByAddingObject:item];
@@ -737,7 +737,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
         type = [item performSelector:@selector(type)];
     }
 
-    if (![type isEqualToString:@"com.milkyway.reborn.openwindow"]) {
+    if (![type isEqualToString:@"com.ministage.openwindow"]) {
         %orig;
         return;
     }
