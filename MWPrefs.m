@@ -2,7 +2,7 @@
 
 NSString *const MWPrefsDidChangeNotification = @"MWPrefsDidChangeNotification";
 
-static CFStringRef const kMWDomain = CFSTR("com.milkyway.reborn");
+static CFStringRef const kMWDomain = CFSTR("com.ministage");
 
 static id MWPrefValue(NSString *key) {
     CFPropertyListRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, kMWDomain);
@@ -23,7 +23,7 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, MWPrefsChanged,
-                                        CFSTR("com.milkyway.reborn/prefschanged"), NULL,
+                                        CFSTR("com.ministage/prefschanged"), NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     });
 }
@@ -42,6 +42,18 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
     id v = MWPrefValue(@"sidebarOffset");
     CGFloat f = v ? [v doubleValue] : 0.45;
     return MAX(0.0, MIN(1.0, f));
+}
+
++ (CGFloat)sidebarScale {
+    id v = MWPrefValue(@"sidebarScale");
+    CGFloat f = v ? [v doubleValue] : 1.0;
+    return MAX(0.5, MIN(1.0, f));
+}
+
++ (CGFloat)sidebarLineScale {
+    id v = MWPrefValue(@"sidebarLineScale");
+    CGFloat f = v ? [v doubleValue] : 1.0;
+    return MAX(0.3, MIN(1.0, f));
 }
 
 + (NSInteger)sidebarSource {
@@ -75,6 +87,11 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
 
 + (BOOL)rememberFrames {
     id v = MWPrefValue(@"rememberFrames");
+    return v ? [v boolValue] : YES;
+}
+
++ (BOOL)closeKillsApp {
+    id v = MWPrefValue(@"closeKillsApp");
     return v ? [v boolValue] : YES;
 }
 
