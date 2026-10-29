@@ -201,6 +201,18 @@ static MWPassthroughWindow *_keyboardWindow = nil;
     return nil;
 }
 
++ (NSArray<NSString *> *)minimizedBundleIDs {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    UIView *rootView = [self hostView];
+    for (UIView *subview in [rootView.subviews copy]) {
+        if (![subview isKindOfClass:[MWWindowView class]]) continue;
+        MWWindowView *w = (MWWindowView *)subview;
+        if (w.isMinimized && w.bundleIdentifier.length && ![out containsObject:w.bundleIdentifier])
+            [out addObject:w.bundleIdentifier];
+    }
+    return out;
+}
+
 + (void)notifyHostBoundsChanged {
     UIView *rootView = [self hostView];
     if (!rootView) return;
@@ -210,7 +222,6 @@ static MWPassthroughWindow *_keyboardWindow = nil;
             [(MWWindowView *)subview mw_hostBoundsDidChange];
         }
     }
-    [[MWDock sharedDock] hostBoundsDidChange];
     [[MWSidebar sharedSidebar] hostBoundsDidChange];
 }
 
