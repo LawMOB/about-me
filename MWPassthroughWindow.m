@@ -163,14 +163,25 @@ static MWPassthroughWindow *_keyboardWindow = nil;
 }
 
 + (void)notifyUpdateLayers {
-    UIView *rootView = [self hostView];
-    if (!rootView) return;
+    static BOOL pending = NO;
 
-    for (UIView *subview in [rootView.subviews copy]) {
-        if ([subview isKindOfClass:[MWWindowView class]]) {
-            [(MWWindowView *)subview updateLayers];
-        }
-    }
+    void (^schedule)(void) = ^{
+        if (pending) return;
+        pending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            pending = NO;
+            UIView *rootView = [MWPassthroughWindow hostView];
+            if (!rootView) return;
+            for (UIView *subview in [rootView.subviews copy]) {
+                if ([subview isKindOfClass:[MWWindowView class]]) {
+                    [(MWWindowView *)subview updateLayers];
+                }
+            }
+        });
+    };
+
+    if ([NSThread isMainThread]) schedule();
+    else dispatch_async(dispatch_get_main_queue(), schedule);
 }
 
 + (void)notifyHostBoundsChanged {
