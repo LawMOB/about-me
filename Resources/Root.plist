@@ -1,0 +1,218 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>A thin line on the screen edge. Swipe it inwards (or tap it) to open the panel, then tap an app to open it in a window.</string>
+			<key>label</key>
+			<string>Edge sidebar</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.milkyway.reborn/prefschanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.milkyway.reborn</string>
+			<key>key</key>
+			<string>sidebarEnabled</string>
+			<key>label</key>
+			<string>Enable edge sidebar</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.milkyway.reborn/prefschanged</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>1</integer>
+			<key>defaults</key>
+			<string>com.milkyway.reborn</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>sidebarSide</string>
+			<key>label</key>
+			<string>Screen side</string>
+			<key>validTitles</key>
+			<array>
+				<string>Left</string>
+				<string>Right</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Moves the line up or down along the edge.</string>
+			<key>label</key>
+			<string>Vertical position</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.milkyway.reborn/prefschanged</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>0.45</real>
+			<key>defaults</key>
+			<string>com.milkyway.reborn</string>
+			<key>isContinuous</key>
+			<false/>
+			<key>key</key>
+			<string>sidebarOffset</string>
+			<key>max</key>
+			<real>1.0</real>
+			<key>min</key>
+			<real>0.0</real>
+			<key>showValue</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Apps in the sidebar</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.milkyway.reborn/prefschanged</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>defaults</key>
+			<string>com.milkyway.reborn</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>sidebarSource</string>
+			<key>label</key>
+			<string>Show</string>
+			<key>validTitles</key>
+			<array>
+				<string>Favorites + recent</string>
+				<string>Favorites only</string>
+				<string>Recent only</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.milkyway.reborn/prefschanged</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>5</integer>
+			<key>defaults</key>
+			<string>com.milkyway.reborn</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>sidebarRecentCount</string>
+			<key>label</key>
+			<string>Recent apps</string>
+			<key>validTitles</key>
+			<array>
+				<string>3</string>
+				<string>4</string>
+				<string>5</string>
+				<string>6</string>
+				<string>8</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>3</integer>
+				<integer>4</integer>
+				<integer>5</integer>
+				<integer>6</integer>
+				<integer>8</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>openFavoritePicker</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Favorite apps</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Window content mode decides how an app follows the window size.
+
+Auto: apps that support resizing re-layout, all others are stretched to fill the window.
+Responsive: always re-layout the app (can crop apps that ignore the new size).
+Stretch: scale the whole screen to fill the window. Never cropped, but not pixel-proportional.
+Fit: keep the screen shape, black bars where needed.</string>
+			<key>label</key>
+			<string>Windows</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.milkyway.reborn/prefschanged</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>defaults</key>
+			<string>com.milkyway.reborn</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>windowMode</string>
+			<key>label</key>
+			<string>Window content mode</string>
+			<key>validTitles</key>
+			<array>
+				<string>Auto</string>
+				<string>Responsive</string>
+				<string>Stretch</string>
+				<string>Fit</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.milkyway.reborn/prefschanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.milkyway.reborn</string>
+			<key>key</key>
+			<string>rememberFrames</string>
+			<key>label</key>
+			<string>Remember window size &amp; position</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>MilkyWay Reborn</string>
+</dict>
+</plist>
