@@ -4,12 +4,12 @@ THEOS_PACKAGE_SCHEME = roothide
 
 include $(THEOS)/makefiles/common.mk
 
-BUNDLE_NAME = MilkyWayRebornPrefs
+BUNDLE_NAME = MiniStagePrefs
 
-MilkyWayRebornPrefs_FILES = MWRootListController.m MWAppPickerController.m
-MilkyWayRebornPrefs_FRAMEWORKS = UIKit
-MilkyWayRebornPrefs_INSTALL_PATH = /Library/PreferenceBundles
-MilkyWayRebornPrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-arc-performSelector-leaks
-MilkyWayRebornPrefs_LDFLAGS += -undefined dynamic_lookup
+MiniStagePrefs_FILES = MWRootListController.m MWAppPickerController.m
+MiniStagePrefs_FRAMEWORKS = UIKit
+MiniStagePrefs_INSTALL_PATH = /Library/PreferenceBundles
+MiniStagePrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-arc-performSelector-leaks
+MiniStagePrefs_LDFLAGS += -undefined dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/bundle.mk
