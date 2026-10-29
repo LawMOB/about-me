@@ -4,12 +4,16 @@
 #import "MWSceneHelper.h"
 #import "MWBackgrounderManager.h"
 #import "MWThemeManager.h"
+#import "MWSidebar.h"
+#import "MWPrefs.h"
 
-#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.macos.scalemode.plist"
+#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
 #define MW_LOG(fmt, ...) NSLog(@"[MilkyWayReborn] " fmt, ##__VA_ARGS__)
 
 // Static retention for RBSAssertions — prevents ARC from releasing them
 static NSMutableDictionary *_activeAssertions = nil;
+
+static void mw_recordMRU(NSString *bundleID);
 
 // Helper: find appLayout by walking superview chain
 static id mw_findAppLayout(UIView *view) {
@@ -120,6 +124,7 @@ static _UISceneLayerHostContainerView *mw_createSceneContainer(FBScene *scene) {
 static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     if (!bundleID) return;
     MW_LOG(@"Creating window for %@ (scene: %@)", bundleID, sceneID);
+    mw_recordMRU(bundleID);
 
     [[MWBackgrounderManager sharedInstance] setForegroundSceneID:(sceneID ?: bundleID) enabled:YES];
     [[MWBackgrounderManager sharedInstance] setForeground:bundleID enabled:YES];
@@ -191,7 +196,7 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 
         UIView *targetView = [MWPassthroughWindow hostView] ?: (UIView *)hostWindow;
         [targetView addSubview:windowView];
-        [windowView mw_presentAnimated];
+        [windowView mw_presentAnimated];   // macOS-style open: cascade placement + fade/scale in
         [MWPassthroughWindow addWindowedId:bundleID];
 
         // Start keep-alive timer (Aerial approach - proactively push foreground state)
@@ -282,7 +287,112 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     });
 }
 
+// ============================================================
+#pragma mark - Open in window (shared by the sidebar and the icon shortcut) + recents
+// ============================================================
+
+static NSMutableArray<NSString *> *_mruBundleIDs = nil;     // apps recently opened in a window
+
+static void mw_recordMRU(NSString *bundleID) {
+    if (!bundleID.length) return;
+    if (!_mruBundleIDs) _mruBundleIDs = [NSMutableArray array];
+    [_mruBundleIDs removeObject:bundleID];
+    [_mruBundleIDs insertObject:bundleID atIndex:0];
+    while (_mruBundleIDs.count > 15) [_mruBundleIDs removeLastObject];
+}
+
+NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+
+    // 1) SpringBoard's own recent apps (what the app switcher shows)
+    @try {
+        Class swCls = NSClassFromString(@"SBMainSwitcherViewController");
+        id switcher = (swCls && [swCls respondsToSelector:@selector(sharedInstance)]) ? [swCls sharedInstance] : nil;
+        id layouts = nil;
+        if (switcher) {
+            for (NSString *name in @[@"recentAppLayouts", @"_recentAppLayouts"]) {
+                SEL sel = NSSelectorFromString(name);
+                if ([switcher respondsToSelector:sel]) {
+                    layouts = [switcher performSelector:sel];
+                    break;
+                }
+            }
+            if (!layouts) layouts = MW_GetIvar(switcher, "_recentAppLayouts");
+        }
+        if ([layouts isKindOfClass:[NSArray class]]) {
+            for (id layout in (NSArray *)layouts) {
+                NSString *bid = mw_bundleIDFromLayout(layout);
+                if (bid.length && ![out containsObject:bid]) [out addObject:bid];
+                if (out.count >= limit) return out;
+            }
+        }
+    } @catch (NSException *e) {
+        MW_LOG(@"MWRecentBundleIDs exception: %@", e);
+    }
+
+    // 2) apps recently opened in a window (also the fallback if the switcher list isn't reachable)
+    for (NSString *bid in _mruBundleIDs) {
+        if (![out containsObject:bid]) [out addObject:bid];
+        if (out.count >= limit) break;
+    }
+    return out;
+}
+
+// Launches the app (suspended, so it doesn't take over the screen), waits for its scene, then windows it.
+static void mw_launchAndWindow(NSString *bundleID) {
+    static NSMutableSet<NSString *> *pending = nil;
+    if (!pending) pending = [NSMutableSet set];
+    if ([pending containsObject:bundleID]) return;
+    [pending addObject:bundleID];
+
+    [(SpringBoard *)[UIApplication sharedApplication] launchApplicationWithIdentifier:bundleID suspended:YES];
+
+    __block dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 0.3 * NSEC_PER_SEC, 0);
+    __block int attempts = 0;
+    dispatch_source_set_event_handler(timer, ^{
+        attempts++;
+        if (attempts > 20) {
+            MW_LOG(@"Timed out waiting for scene for %@", bundleID);
+            dispatch_source_cancel(timer);
+            timer = nil;
+            [pending removeObject:bundleID];
+            return;
+        }
+
+        FBScene *scene = [MWSceneHelper getFBScene:bundleID];
+        if (!scene) return;
+
+        NSString *sceneID = nil;
+        if ([scene respondsToSelector:@selector(identifier)])
+            sceneID = [scene identifier];
+        if (!sceneID) return;
+
+        MW_LOG(@"Scene found: %@ for %@", sceneID, bundleID);
+        dispatch_source_cancel(timer);
+        timer = nil;
+        [pending removeObject:bundleID];
+
+        mw_createWindowForApp(bundleID, sceneID);
+    });
+    dispatch_resume(timer);
+}
+
+void MWOpenAppInWindow(NSString *bundleID) {
+    if (!bundleID.length) return;
+
+    MWWindowView *existing = [MWPassthroughWindow windowViewForBundleID:bundleID];
+    if (existing) {                                       // already windowed: just bring it back
+        if (existing.isMinimized) [existing restoreAnimated:YES];
+        else [existing mw_bringToFront];
+        return;
+    }
+    mw_launchAndWindow(bundleID);
+}
+
+// ============================================================
 #pragma mark - SBApplication: Force Medusa capability
+// ============================================================
 
 %hook SBApplication
 - (BOOL)isMedusaCapable {
@@ -296,7 +406,9 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - SpringBoard: Setup passthrough window on launch
+// ============================================================
 
 %hook SpringBoard
 - (void)applicationDidFinishLaunching:(id)application {
@@ -322,10 +434,15 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     [MWPassthroughWindow setSharedInstance:window];
     window.hidden = NO;
     MW_LOG(@"Passthrough window created");
+
+    [MWPrefs start];                                   // live updates from Settings
+    [[MWSidebar sharedSidebar] attachIfNeeded];        // edge sidebar (favorites / recent apps)
 }
 %end
 
+// ============================================================
 #pragma mark - SBAppLayout: Add helper accessors (legacy compat)
+// ============================================================
 
 %hook SBAppLayout
 %new
@@ -344,7 +461,10 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - App Switcher: Long press to window
+// Hook SBFluidSwitcherItemContainer which HAS appLayout on iOS 26
+// ============================================================
 
 %hook SBFluidSwitcherItemContainer
 - (id)initWithFrame:(CGRect)frame {
@@ -449,12 +569,16 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - FBScene: Force foreground for managed scenes
+// ============================================================
 
 %hook FBScene
 - (void)updateSettings:(id)settings withTransitionContext:(id)ctx completion:(id)completion {
     MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
     if ([mgr shouldKeepForeground:self]) {
+        // ALWAYS let the update through but force foreground=YES
+        // Blocking updates prevents RunningBoard from keeping the process alive
         @try {
             id mutableSettings = [settings mutableCopy];
             if (mutableSettings && [mutableSettings respondsToSelector:@selector(setForeground:)]) {
@@ -468,7 +592,13 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - UIMutableApplicationSceneSettings: Force foreground
+// Original MilkyWayCore hooks updateSettings:withTransitionContext:completion:
+// on BOTH FBScene AND UIMutableApplicationSceneSettings with the SAME logic:
+// get _identifier, check foreground arrays, set _foreground=YES on settings.
+// On iOS 26, UIMASS uses setDeactivationReasons: separately, so we hook both.
+// ============================================================
 
 %hook UIMutableApplicationSceneSettings
 - (void)setDeactivationReasons:(unsigned long long)reasons {
@@ -515,7 +645,11 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - SBApplication: Clean up on exit (matching original)
+// Original MilkyWayCore: removes bundleID from arrays, then calls original.
+// Does NOT block exit - just cleans up tracked state.
+// ============================================================
 
 %hook SBApplication
 - (void)_didExitWithContext:(id)ctx {
@@ -536,7 +670,13 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - _UISceneHostingActivationStateHostComponent:
+// This is the THIRD system that controls scene rendering on iOS 26.
+// It uses _foregroundAssertionCount to decide if a scene should render.
+// Even if FBScene.foreground=YES and deactivationReasons=0,
+// this component can independently stop rendering if assertion count is 0.
+// ============================================================
 
 %hook _UISceneHostingActivationStateHostComponent
 - (void)setForeground:(BOOL)fg {
@@ -581,7 +721,9 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - FBSceneLayerManager: Notify on layer changes
+// ============================================================
 
 %hook FBSceneLayerManager
 - (void)_setLayers:(id)layers {
@@ -590,7 +732,9 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 }
 %end
 
+// ============================================================
 #pragma mark - SBIconView: Context Menu shortcut
+// ============================================================
 
 %hook SBIconView
 - (NSArray *)applicationShortcutItems {
@@ -624,39 +768,13 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 
     MW_LOG(@"Open in Window shortcut for %@", bundleID);
 
-    [(SpringBoard *)[UIApplication sharedApplication] launchApplicationWithIdentifier:bundleID suspended:YES];
-
-    __block dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 0.3 * NSEC_PER_SEC, 0);
-    __block int attempts = 0;
-    dispatch_source_set_event_handler(timer, ^{
-        attempts++;
-        if (attempts > 20) {
-            MW_LOG(@"Timed out waiting for scene for %@", bundleID);
-            dispatch_source_cancel(timer);
-            timer = nil;
-            return;
-        }
-
-        FBScene *scene = [MWSceneHelper getFBScene:bundleID];
-        if (!scene) return;
-
-        NSString *sceneID = nil;
-        if ([scene respondsToSelector:@selector(identifier)])
-            sceneID = [scene identifier];
-        if (!sceneID) return;
-
-        MW_LOG(@"Scene found: %@ for %@", sceneID, bundleID);
-        dispatch_source_cancel(timer);
-        timer = nil;
-
-        mw_createWindowForApp(bundleID, sceneID);
-    });
-    dispatch_resume(timer);
+    MWOpenAppInWindow(bundleID);
 }
 %end
 
+// ============================================================
 #pragma mark - Constructor
+// ============================================================
 
 %ctor {
     @autoreleasepool {
