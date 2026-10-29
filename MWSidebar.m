@@ -20,11 +20,20 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 #define MW_PANEL_MARGIN  8.0
 #define MW_SECTION_GAP   MWPS(10.0)
 
-// Edge zone: reacts immediately to an inward swipe (no gesture-recognizer delay) or a tap.
+// Small window that only covers the edge line. Because the window itself is only as big as the line,
+// the system routes touches there to us (not to the app underneath).
+@interface MWSidebarZoneWindow : UIWindow
+@end
+@implementation MWSidebarZoneWindow
+- (BOOL)canBecomeKeyWindow { return NO; }
+@end
+
+// Edge zone: swipe inwards to open (no tap). Points are reported in the host's coordinate space,
+// so it also works when the host window is rotated.
 @interface MWSidebarZone : UIView
 @property (nonatomic, assign) BOOL inwardIsPositive;     // YES when the sidebar is on the left edge
 @property (nonatomic, copy) void (^onSwipe)(void);
-@property (nonatomic, copy) void (^onTap)(void);
+@property (nonatomic, copy) CGPoint (^hostPoint)(UITouch *touch);
 @end
 
 @implementation MWSidebarZone {
@@ -32,33 +41,27 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     CGFloat _maxInward;
     BOOL _fired;
 }
+- (CGPoint)mw_point:(UITouch *)t { return self.hostPoint ? self.hostPoint(t) : [t locationInView:nil]; }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    _start = [[touches anyObject] locationInView:self.superview];
+    _start = [self mw_point:[touches anyObject]];
     _maxInward = 0;
     _fired = NO;
 }
-- (CGFloat)mw_inwardForTouch:(UITouch *)t {
-    CGPoint p = [t locationInView:self.superview];
-    CGFloat dx = p.x - _start.x;
-    return self.inwardIsPositive ? dx : -dx;
-}
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_fired) return;
-    CGFloat inward = [self mw_inwardForTouch:[touches anyObject]];
+    CGFloat dx = [self mw_point:[touches anyObject]].x - _start.x;
+    CGFloat inward = self.inwardIsPositive ? dx : -dx;
     _maxInward = MAX(_maxInward, inward);
-    if (inward > 5.0) {                      // was 8pt; any small inward drag opens the panel
+    if (inward > 5.0) {
         _fired = YES;
         if (self.onSwipe) self.onSwipe();
     }
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_fired) return;
-    CGPoint p = [[touches anyObject] locationInView:self.superview];
-    if (_maxInward > 3.0) { _fired = YES; if (self.onSwipe) self.onSwipe(); return; }
-    if (hypot(p.x - _start.x, p.y - _start.y) < 10.0 && self.onTap) self.onTap();
+    if (_maxInward > 3.0) { _fired = YES; if (self.onSwipe) self.onSwipe(); }
 }
-// The system edge-gesture gate can cancel touches that start right on the screen edge.
-// If the finger already moved inward, treat that as a swipe instead of dropping it.
+// The system can cancel touches that start right on the screen edge: keep a swipe that already started.
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_fired) return;
     if (_maxInward > 2.0) { _fired = YES; if (self.onSwipe) self.onSwipe(); }
@@ -92,6 +95,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     MWSidebarZone *_zone;              // invisible touch area on the edge
     UIScreenEdgePanGestureRecognizer *_edgePan;   // system-sanctioned edge swipe (works through the edge gesture gate)
     UIView *_handle;                   // the visible line
+    MWSidebarZoneWindow *_zoneWindow;  // tiny window that owns the edge zone
     UIVisualEffectView *_panel;
     UIScrollView *_scroll;
     BOOL _opened;
@@ -124,8 +128,8 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zone = [[MWSidebarZone alloc] init];
     _zone.backgroundColor = [UIColor clearColor];
     _zone.onSwipe = ^{ [weakSelf openAnimated:YES]; };
-    _zone.onTap = ^{ [weakSelf openAnimated:YES]; };
-    [self addSubview:_zone];
+    _zone.hostPoint = ^CGPoint(UITouch *t) { return [weakSelf mw_hostPointForTouch:t]; };
+    _zone.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     _edgePan = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(mw_edgePan:)];
     _edgePan.edges = UIRectEdgeRight;
@@ -169,8 +173,47 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
         self.frame = host.bounds;
         [host addSubview:self];
     }
+    [self mw_ensureZoneWindow];
     [self reloadFromPrefs];
     [self raise];
+}
+
+- (void)mw_ensureZoneWindow {
+    if (_zoneWindow) return;
+    UIWindowScene *scene = nil;
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)sc; break; }
+    }
+    _zoneWindow = scene ? [[MWSidebarZoneWindow alloc] initWithWindowScene:scene]
+                        : [[MWSidebarZoneWindow alloc] initWithFrame:CGRectZero];
+    _zoneWindow.backgroundColor = [UIColor clearColor];
+    _zoneWindow.windowLevel = UIWindowLevelAlert + 600;      // above the host window (+500)
+    UIView *content = _zoneWindow;
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        UIViewController *vc = [[UIViewController alloc] init];
+        vc.view.backgroundColor = [UIColor clearColor];
+        _zoneWindow.rootViewController = vc;
+        content = vc.view;
+    }
+    _zone.frame = content.bounds;
+    [content addSubview:_zone];
+    _zoneWindow.hidden = NO;
+}
+
+// touch (in the zone window) -> host coordinates
+- (CGPoint)mw_hostPointForTouch:(UITouch *)t {
+    UIWindow *zw = t.window ?: _zoneWindow;
+    CGPoint screenPt = [zw convertPoint:[t locationInView:nil] toWindow:nil];
+    UIWindow *hw = self.window;
+    if (!hw) return screenPt;
+    return [self convertPoint:[hw convertPoint:screenPt fromWindow:nil] fromView:nil];
+}
+
+// host rect -> zone window coordinates (works while the host window is rotated)
+- (CGRect)mw_zoneWindowRectFromHostRect:(CGRect)r {
+    CGRect inHostWindow = [self convertRect:r toView:nil];
+    UIWindow *hw = self.window;
+    return hw ? [hw convertRect:inHostWindow toWindow:nil] : inHostWindow;
 }
 
 - (void)raise {
@@ -190,6 +233,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 - (void)reloadFromPrefs {
     BOOL enabled = [MWPrefs sidebarEnabled];
     self.hidden = !enabled;
+    _zoneWindow.hidden = !enabled || _opened;
     if (!enabled) [self closeAnimated:NO];
     else if (_opened) [self mw_rebuildItems];
     [self setNeedsLayout];
@@ -227,14 +271,24 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     [super layoutSubviews];
 
     _backdrop.frame = self.bounds;
-    _zone.frame = [self mw_zoneFrame];
+    CGRect zf = [self mw_zoneFrame];
     BOOL left = [self mw_onLeft];
     _zone.inwardIsPositive = left;
     UIRectEdge edge = left ? UIRectEdgeLeft : UIRectEdgeRight;
     if (_edgePan.edges != edge) _edgePan.edges = edge;
-    CGFloat hw = MW_HANDLE_W, hh = MW_HANDLE_H;
-    _handle.frame = CGRectMake(left ? 2.0 : MW_ZONE_W - hw - 2.0, (MW_ZONE_H - hh) / 2.0, hw, hh);
-    _handle.layer.cornerRadius = hw / 2.0;
+
+    if (_zoneWindow && self.window) {
+        CGRect screenRect = [self mw_zoneWindowRectFromHostRect:zf];
+        if (!CGRectEqualToRect(_zoneWindow.frame, screenRect)) _zoneWindow.frame = screenRect;
+        _zone.frame = _zone.superview.bounds;
+
+        CGFloat hw = MW_HANDLE_W, hh = MW_HANDLE_H;
+        CGRect handleHost = CGRectMake(zf.origin.x + (left ? 2.0 : MW_ZONE_W - hw - 2.0),
+                                       zf.origin.y + (MW_ZONE_H - hh) / 2.0, hw, hh);
+        CGRect hs = [self mw_zoneWindowRectFromHostRect:handleHost];
+        _handle.frame = [_zoneWindow convertRect:hs fromWindow:nil];
+        _handle.layer.cornerRadius = MIN(_handle.bounds.size.width, _handle.bounds.size.height) / 2.0;
+    }
     _panel.layer.cornerRadius = MWPS(24.0);
 
     if (_opened) {
@@ -246,10 +300,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 // Only the edge handle (and, while open, the panel / backdrop) take touches; everything else falls through.
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.01) return nil;
-    if (!_opened) {
-        CGPoint p = [self convertPoint:point toView:_zone];
-        return [_zone pointInside:p withEvent:event] ? [_zone hitTest:p withEvent:event] : nil;
-    }
+    if (!_opened) return nil;      // the edge zone lives in its own small window
     UIView *v = [super hitTest:point withEvent:event];
     return (v == self) ? nil : v;
 }
@@ -348,6 +399,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     if (_panelHeight < 1) return;                           // nothing to show
 
     _opened = YES;
+    _zoneWindow.hidden = YES;
     _backdrop.hidden = NO;
     _panel.hidden = NO;
     [self raise];
@@ -361,7 +413,6 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     void (^show)(void) = ^{
         self->_panel.transform = CGAffineTransformIdentity;
         self->_panel.alpha = 1;
-        self->_zone.alpha = 0;
     };
     if (animated) {
         [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0
@@ -374,13 +425,13 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 - (void)closeAnimated:(BOOL)animated {
     if (!_opened) return;
     _opened = NO;
+    _zoneWindow.hidden = ![MWPrefs sidebarEnabled];
     _backdrop.hidden = YES;
 
     CGFloat dx = ([self mw_onLeft] ? -1.0 : 1.0) * (MW_PANEL_W + 24.0);
     void (^hide)(void) = ^{
         self->_panel.transform = CGAffineTransformMakeTranslation(dx, 0);
         self->_panel.alpha = 0;
-        self->_zone.alpha = 1;
     };
     void (^done)(BOOL) = ^(BOOL finished) {
         if (!self->_opened) {
