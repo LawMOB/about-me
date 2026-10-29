@@ -5,7 +5,32 @@
 #import "MWDock.h"
 #import <QuartzCore/QuartzCore.h>
 
-#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
+#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.macos.scalemode.plist"
+#define FRAMES_PLIST     @"/var/mobile/Library/Preferences/com.milkyway.macos.windowframes.plist"
+
+static NSMutableDictionary *MWFrameStore(void) {
+    static NSMutableDictionary *store = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        store = [[NSDictionary dictionaryWithContentsOfFile:FRAMES_PLIST] mutableCopy] ?: [NSMutableDictionary dictionary];
+    });
+    return store;
+}
+
+static void MWSaveFrame(NSString *bundleID, CGRect frame) {
+    if (!bundleID.length) return;
+    MWFrameStore()[bundleID] = NSStringFromCGRect(frame);
+    [MWFrameStore() writeToFile:FRAMES_PLIST atomically:YES];
+}
+
+static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
+    NSString *s = bundleID ? MWFrameStore()[bundleID] : nil;
+    if (![s isKindOfClass:[NSString class]]) return NO;
+    CGRect r = CGRectFromString(s);
+    if (r.size.width < 1 || r.size.height < 1) return NO;
+    *out = r;
+    return YES;
+}
 
 #define MW_TITLEBAR_H       32.0
 #define MW_CORNER_RADIUS    12.0
@@ -25,7 +50,7 @@
 
 #define MW_EDGE_OUT         12.0
 #define MW_EDGE_IN          4.0
-#define MW_CORNER_HANDLE    28.0
+#define MW_CORNER_HANDLE    24.0
 
 typedef NS_OPTIONS(NSUInteger, MWEdge) {
     MWEdgeNone   = 0,
@@ -89,6 +114,16 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) CGPoint dragOffset;
 @property (nonatomic) CGSize lastHostSize;
 
+// cached scene info (avoids NSInvocation calls on every frame while resizing)
+@property (nonatomic) BOOL sceneInfoValid;
+@property (nonatomic) BOOL portraitLike;
+@property (nonatomic) CGSize legacySceneSize;
+@property (nonatomic) CGFloat titleTextWidth;
+
+// remembered position from a previous session
+@property (nonatomic) BOOL hasSavedOrigin;
+@property (nonatomic) CGPoint savedOrigin;
+
 @end
 
 @implementation MWWindowView
@@ -120,7 +155,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     // Content container
     UIView *mainView = [[UIView alloc] init];
-    mainView.backgroundColor = [UIColor systemBackgroundColor];
+    mainView.backgroundColor = [UIColor blackColor];
     mainView.clipsToBounds = YES;
     self.mainView = mainView;
 
@@ -238,6 +273,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)setDisplayTitle:(NSString *)title {
     self.titleLabel.text = title ?: @"";
+    self.titleTextWidth = ceil([self.titleLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, MW_TITLEBAR_H)].width);
     [self setNeedsLayout];
 }
 
@@ -246,14 +282,25 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     id val = self.bundleIdentifier ? prefs[self.bundleIdentifier] : nil;
     if (val) return [val boolValue];
 
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
-        Class sbAppCtrl = NSClassFromString(@"SBApplicationController");
-        if (sbAppCtrl && self.bundleIdentifier) {
-            SBApplication *app = [[sbAppCtrl sharedInstance] applicationWithBundleIdentifier:self.bundleIdentifier];
-            if ([app respondsToSelector:@selector(isMedusaCapable)]) return [app isMedusaCapable];
-        }
+    Class sbAppCtrl = NSClassFromString(@"SBApplicationController");
+    if (sbAppCtrl && self.bundleIdentifier) {
+        SBApplication *app = [[sbAppCtrl sharedInstance] applicationWithBundleIdentifier:self.bundleIdentifier];
+        if ([app respondsToSelector:@selector(isMedusaCapable)]) return [app isMedusaCapable];
     }
-    return YES;
+    return NO;
+}
+
+// Height/width of the app content (legacy mode), in window orientation space.
+- (CGFloat)mw_legacyAspect {
+    if (!self.sceneInfoValid) {
+        self.portraitLike = [self contentViewOrientation] <= 2;
+        self.legacySceneSize = [self contentViewFrame].size;
+        self.sceneInfoValid = YES;
+    }
+    CGSize s = self.legacySceneSize;
+    if (!self.portraitLike) s = CGSizeMake(s.height, s.width);
+    if (s.width < 1 || s.height < 1) return 844.0 / 390.0;
+    return s.height / s.width;
 }
 
 - (CGRect)mw_initialFrame {
@@ -262,6 +309,19 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGFloat bw = portraitLike ? cv.size.width : cv.size.height;
     CGFloat bh = portraitLike ? cv.size.height : cv.size.width;
     if (bw < 1 || bh < 1) { bw = 390; bh = 844; }
+
+    // Re-opening an app: restore the size (and position) it had last time
+    CGRect saved;
+    if (MWLoadFrame(self.bundleIdentifier, &saved)) {
+        CGFloat sw = MAX(saved.size.width, MW_MIN_WINDOW_W);
+        CGFloat sh = MAX(saved.size.height, MW_MIN_WINDOW_H);
+        if (!self.responsive) {                       // legacy: keep the screen aspect ratio
+            sh = round(sw * [self mw_legacyAspect]) + MW_TITLEBAR_H;
+        }
+        self.hasSavedOrigin = YES;
+        self.savedOrigin = saved.origin;
+        return CGRectMake(saved.origin.x, saved.origin.y, sw, sh);
+    }
 
     BOOL pad = [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad;
     CGFloat w = round(bw * (pad ? 0.6 : 0.8));
@@ -363,7 +423,11 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.titleBar.frame = CGRectMake(0, 0, w, titleH);
     self.titleBlur.frame = self.titleBar.bounds;
     self.titleSeparator.frame = CGRectMake(0, titleH - px, w, px);
-    self.mainView.frame = CGRectMake(0, titleH, w, MAX(0, h - titleH));
+    if (self.isFullscreen) {
+        self.mainView.frame = b;
+    } else {
+        self.mainView.frame = CGRectMake(0, titleH, w, MAX(0, h - titleH));
+    }
 
     [self mw_layoutTitleBarItems];
     [self mw_layoutHandles];
@@ -373,7 +437,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     if (self.liveResizing) {
         [self mw_layoutContentCommit:NO];
-        [self mw_scheduleCommit];
+        if (self.responsive) [self mw_scheduleCommit];
     } else {
         [self mw_layoutContentCommit:YES];
     }
@@ -410,7 +474,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         return;
     }
 
-    CGFloat textW = ceil([self.titleLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, MW_TITLEBAR_H)].width);
+    CGFloat textW = self.titleTextWidth;
     CGFloat tw = MIN(textW, avail - MW_ICON_SIZE - MW_ICON_TEXT_GAP);
     CGFloat groupW = MW_ICON_SIZE + MW_ICON_TEXT_GAP + tw;
     CGFloat x = floor((w - groupW) / 2.0);
@@ -424,7 +488,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
     CGFloat o = MW_EDGE_OUT, i = MW_EDGE_IN, c = MW_CORNER_HANDLE;
-    CGFloat cornerReach = c - o;   // how far a corner handle reaches into the window
+    CGFloat cornerReach = c - o;
 
     for (MWResizeHandle *hd in self.handles) {
         hd.hidden = self.isFullscreen;
@@ -459,7 +523,13 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGSize area = self.mainView.bounds.size;
     if (area.width < 1 || area.height < 1) return;
 
-    BOOL portraitLike = [self contentViewOrientation] <= 2;
+    // Scene info is cached while resizing: reading it goes through NSInvocation and is slow.
+    if (commit || !self.sceneInfoValid) {
+        self.portraitLike = [self contentViewOrientation] <= 2;
+        if (!self.responsive) self.legacySceneSize = [self contentViewFrame].size;
+        self.sceneInfoValid = YES;
+    }
+    BOOL portraitLike = self.portraitLike;
     CGSize sceneSize;
 
     if (self.responsive) {
@@ -475,17 +545,29 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         }
         sceneSize = self.sceneSize;
     } else {
-        sceneSize = [self contentViewFrame].size;
+        sceneSize = self.legacySceneSize;
     }
 
     // contentView lives in the window's (screen) orientation space
     CGSize viewSize = portraitLike ? sceneSize : CGSizeMake(sceneSize.height, sceneSize.width);
     if (viewSize.width < 1 || viewSize.height < 1) return;
 
-    cv.layer.anchorPoint = CGPointZero;
-    cv.bounds = CGRectMake(0, 0, viewSize.width, viewSize.height);
-    cv.layer.position = CGPointZero;
-    cv.transform = CGAffineTransformMakeScale(area.width / viewSize.width, area.height / viewSize.height);
+    CGFloat sx, sy;
+    CGPoint pos = CGPointZero;
+    if (self.responsive) {
+        sx = area.width / viewSize.width;
+        sy = area.height / viewSize.height;
+    } else {
+        sx = sy = MIN(area.width / viewSize.width, area.height / viewSize.height);
+        pos = CGPointMake((area.width - viewSize.width * sx) / 2.0, (area.height - viewSize.height * sy) / 2.0);
+    }
+
+    if (!CGPointEqualToPoint(cv.layer.anchorPoint, CGPointZero)) cv.layer.anchorPoint = CGPointZero;
+    if (!CGSizeEqualToSize(cv.bounds.size, viewSize) || !CGPointEqualToPoint(cv.bounds.origin, CGPointZero))
+        cv.bounds = CGRectMake(0, 0, viewSize.width, viewSize.height);
+    if (!CGPointEqualToPoint(cv.layer.position, pos)) cv.layer.position = pos;
+    CGAffineTransform t = CGAffineTransformMakeScale(sx, sy);
+    if (!CGAffineTransformEqualToTransform(cv.transform, t)) cv.transform = t;
 }
 
 - (void)mw_scheduleCommit {
@@ -574,6 +656,10 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     x = MAX(0, MIN(x, hs.width - s.width));
     y = MAX(top, MIN(y, hs.height - s.height - 20.0));
     self.frame = CGRectMake(x, y, s.width, s.height);
+    if (self.hasSavedOrigin) {
+        self.frame = CGRectMake(self.savedOrigin.x, self.savedOrigin.y, s.width, s.height);
+        self.center = [self mw_clampedCenter:self.center];
+    }
     self.lastHostSize = hs;
     [self layoutIfNeeded];
 
@@ -602,10 +688,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 #pragma mark - Host changes (rotation etc.)
 
 - (CGRect)mw_fullscreenFrame {
-    UIView *host = self.superview;
-    CGRect hb = host.bounds;
-    CGFloat top = host.safeAreaInsets.top;
-    return CGRectMake(hb.origin.x, hb.origin.y + top, hb.size.width, MAX(0, hb.size.height - top));
+    return self.superview.bounds;
 }
 
 - (CGPoint)mw_clampedCenter:(CGPoint)center {
@@ -621,6 +704,13 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     ox = MAX(keep - s.width, MIN(ox, hs.width - keep));
     oy = MAX(top, MIN(oy, hs.height - MW_TITLEBAR_H - 6.0));
     return CGPointMake(ox + s.width / 2.0, oy + s.height / 2.0);
+}
+
+- (void)mw_saveFrame {
+    if (!self.bundleIdentifier || self.closing) return;
+    CGRect f = self.isFullscreen ? self.restoreFrame : self.frame;
+    if (f.size.width < MW_MIN_WINDOW_W || f.size.height < MW_MIN_WINDOW_H) return;
+    MWSaveFrame(self.bundleIdentifier, f);
 }
 
 - (void)mw_hostBoundsDidChange {
@@ -658,6 +748,10 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             self.center = [self mw_clampedCenter:c];
             break;
         }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+            [self mw_saveFrame];
+            break;
         default: break;
     }
 }
@@ -698,6 +792,39 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     return CGRectMake(left, top, right - left, bottom - top);
 }
 
+// Legacy (non-responsive) apps: the window keeps the screen's aspect ratio while resizing, so the
+// scaled app always fills the window exactly (no black bars, nothing cropped).
+- (CGRect)mw_frameByResizingLocked:(CGRect)start edges:(MWEdge)edges translation:(CGPoint)t {
+    UIView *host = self.superview;
+    CGRect hb = host.bounds;
+    CGFloat safeTop = host.safeAreaInsets.top;
+    CGFloat r = [self mw_legacyAspect];
+    CGFloat titleH = MW_TITLEBAR_H;
+
+    BOOL horizontal = (edges & (MWEdgeLeft | MWEdgeRight)) != 0;
+    CGFloat desiredW;
+    if (horizontal) {
+        desiredW = (edges & MWEdgeLeft) ? start.size.width - t.x : start.size.width + t.x;
+    } else {
+        CGFloat desiredH = start.size.height + ((edges & MWEdgeTop) ? -t.y : t.y);
+        desiredW = (desiredH - titleH) / r;
+    }
+
+    CGFloat anchorX = (edges & MWEdgeLeft) ? CGRectGetMaxX(start) : CGRectGetMinX(start);
+    CGFloat anchorY = (edges & MWEdgeTop)  ? CGRectGetMaxY(start) : CGRectGetMinY(start);
+    CGFloat maxW = (edges & MWEdgeLeft) ? anchorX - CGRectGetMinX(hb) : CGRectGetMaxX(hb) - anchorX;
+    CGFloat maxH = (edges & MWEdgeTop)  ? anchorY - (CGRectGetMinY(hb) + safeTop) : CGRectGetMaxY(hb) - anchorY;
+
+    CGFloat minW = MAX(MW_MIN_WINDOW_W, (MW_MIN_WINDOW_H - titleH) / r);
+    CGFloat hi = MAX(minW, MIN(maxW, (maxH - titleH) / r));
+    CGFloat w = round(MAX(minW, MIN(desiredW, hi)));
+    CGFloat h = round(w * r + titleH);
+
+    CGFloat x = (edges & MWEdgeLeft) ? anchorX - w : anchorX;
+    CGFloat y = (edges & MWEdgeTop)  ? anchorY - h : anchorY;
+    return CGRectMake(x, y, w, h);
+}
+
 - (void)resizePanAction:(UIPanGestureRecognizer *)gesture {
     if (self.isFullscreen || self.closing || !self.superview) return;
     MWResizeHandle *handle = (MWResizeHandle *)gesture.view;
@@ -711,7 +838,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
         case UIGestureRecognizerStateChanged: {
             CGPoint t = [gesture translationInView:self.superview];
-            self.frame = [self mw_frameByResizing:self.resizeStartFrame edges:handle.edges translation:t];
+            self.frame = self.responsive
+                ? [self mw_frameByResizing:self.resizeStartFrame edges:handle.edges translation:t]
+                : [self mw_frameByResizingLocked:self.resizeStartFrame edges:handle.edges translation:t];
             break;
         }
 
@@ -721,6 +850,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             if (self.liveResizing) {
                 self.liveResizing = NO;
                 [self mw_layoutContentCommit:YES];
+                [self mw_saveFrame];
             }
             break;
 
@@ -763,6 +893,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         target = rf;
         radius = MW_CORNER_RADIUS;
         shadow = MW_SHADOW_OPACITY;
+        MWSaveFrame(self.bundleIdentifier, rf);
     }
 
     void (^changes)(void) = ^{
@@ -853,6 +984,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)closeButtonAction:(id)sender {
     if (self.closing) return;
+    [self mw_saveFrame];
     self.closing = YES;
     self.userInteractionEnabled = NO;
 
@@ -879,6 +1011,14 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     // Stop keep-alive timer
     [MWSceneHelper stopKeepAliveForBundleID:self.bundleIdentifier];
+
+    // Responsive mode changed the app's scene size: give it back the full screen size
+    if (self.responsive) {
+        CGSize screen = [UIScreen mainScreen].bounds.size;
+        CGFloat shortSide = MIN(screen.width, screen.height), longSide = MAX(screen.width, screen.height);
+        BOOL portrait = [self contentViewOrientation] <= 2;
+        [self updateContentViewFrame:CGRectMake(0, 0, portrait ? shortSide : longSide, portrait ? longSide : shortSide)];
+    }
 
     NSString *sceneID = [self.scene identifier];
     if (sceneID) {
