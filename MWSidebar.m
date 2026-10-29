@@ -5,8 +5,9 @@
 #import <QuartzCore/QuartzCore.h>
 
 // Touch area on the screen edge (bigger than the visible line so it is easy to grab; not scaled)
-#define MW_ZONE_W        56.0
-#define MW_ZONE_H        260.0
+// The touch zone hugs the visible line (small padding only) - swiping next to the line does nothing
+#define MW_ZONE_W        28.0
+#define MW_ZONE_H        (MW_HANDLE_H + 30.0)
 
 // Everything below follows the "Sidebar size" / "Line size" sliders in Settings
 static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
