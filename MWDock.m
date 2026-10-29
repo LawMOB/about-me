@@ -33,6 +33,7 @@ UIImage *MWIconForBundleID(NSString *bundleID) {
         return img;
     }
 
+    // Placeholder (not cached, so a real icon is picked up on the next call)
     CGFloat size = 60;
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, [UIScreen mainScreen].scale);
     UIBezierPath *bg = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, size, size) cornerRadius:size * 0.225];
@@ -71,7 +72,7 @@ void MWSetShadowPath(CALayer *layer, UIBezierPath *path) {
 #pragma mark - Dock item
 
 @interface MWDockItem : UIButton
-@property (nonatomic, weak) MWWindowView *window;
+@property (nonatomic, weak) MWWindowView *targetWindow;
 @end
 
 @implementation MWDockItem
@@ -152,7 +153,7 @@ void MWSetShadowPath(CALayer *layer, UIBezierPath *path) {
 
 - (MWDockItem *)mw_itemForWindow:(MWWindowView *)window {
     for (MWDockItem *item in _items) {
-        if (item.window == window) return item;
+        if (item.targetWindow == window) return item;
     }
     return nil;
 }
@@ -173,7 +174,7 @@ void MWSetShadowPath(CALayer *layer, UIBezierPath *path) {
     if ([self mw_itemForWindow:window]) return [self centerForWindow:window];
 
     MWDockItem *item = [MWDockItem buttonWithType:UIButtonTypeCustom];
-    item.window = window;
+    item.targetWindow = window;
     item.frame = [self mw_frameForItemAtIndex:_items.count];
     item.clipsToBounds = YES;
     item.layer.cornerRadius = MW_DOCK_ITEM * 0.225;
@@ -209,7 +210,7 @@ void MWSetShadowPath(CALayer *layer, UIBezierPath *path) {
 }
 
 - (void)itemTapped:(MWDockItem *)item {
-    MWWindowView *window = item.window;
+    MWWindowView *window = item.targetWindow;
     if (window) [window restoreAnimated:YES];
 }
 
