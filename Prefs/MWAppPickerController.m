@@ -1,6 +1,6 @@
 #import "MWAppPickerController.h"
 
-#define MW_DOMAIN CFSTR("com.milkyway.reborn")
+#define MW_DOMAIN CFSTR("com.ministage")
 
 @interface UIImage (MWPrefsPrivate)
 + (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)bundleIdentifier format:(int)format scale:(CGFloat)scale;
@@ -127,7 +127,7 @@
     CFPreferencesSetAppValue(CFSTR("favorites"), (__bridge CFArrayRef)[self.favorites copy], MW_DOMAIN);
     CFPreferencesAppSynchronize(MW_DOMAIN);
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                         CFSTR("com.milkyway.reborn/prefschanged"), NULL, NULL, YES);
+                                         CFSTR("com.ministage/prefschanged"), NULL, NULL, YES);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
