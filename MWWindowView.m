@@ -5,8 +5,12 @@
 #import "MWDock.h"
 #import <QuartzCore/QuartzCore.h>
 
-#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.macos.scalemode.plist"
-#define FRAMES_PLIST     @"/var/mobile/Library/Preferences/com.milkyway.macos.windowframes.plist"
+// Per-app mode: { "<bundle id>" = true; } -> responsive (scene is resized to the window)
+//               { "<bundle id>" = false; } -> legacy (whole screen scaled into the window)
+// No entry: responsive only if the app is multitasking capable, otherwise legacy.
+#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
+// Remembered window frame per app (so re-opening an app restores its size/position)
+#define FRAMES_PLIST     @"/var/mobile/Library/Preferences/com.milkyway.reborn.windowframes.plist"
 
 static NSMutableDictionary *MWFrameStore(void) {
     static NSMutableDictionary *store = nil;
@@ -32,9 +36,10 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
     return YES;
 }
 
+// ---- Look & feel ---------------------------------------------------------------------------
 #define MW_TITLEBAR_H       32.0
 #define MW_CORNER_RADIUS    12.0
-#define MW_LIGHT_D          14.0
+#define MW_LIGHT_D          14.0     // traffic light diameter
 #define MW_LIGHT_GAP        8.0
 #define MW_LIGHT_LEFT       16.0
 #define MW_ICON_SIZE        18.0
@@ -43,14 +48,19 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 #define MW_SHADOW_RADIUS    24.0
 #define MW_SHADOW_OFFSET_Y  12.0
 
+// ---- Sizing --------------------------------------------------------------------------------
+// Smallest window (chrome included). Chrome is laid out manually so nothing is ever clipped.
 #define MW_MIN_WINDOW_W     260.0
 #define MW_MIN_WINDOW_H     200.0
+// Smallest size the *app* is ever asked to lay itself out in. Below this the app is
+// scaled down uniformly (not cropped), so buttons/tab bars never get cut off.
 #define MW_MIN_LOGICAL_W    320.0
 #define MW_MIN_LOGICAL_H    320.0
 
-#define MW_EDGE_OUT         12.0
-#define MW_EDGE_IN          4.0
-#define MW_CORNER_HANDLE    24.0
+// ---- Resize handles (invisible, touch friendly) ---------------------------------------------
+#define MW_EDGE_OUT         12.0     // grab area outside the window
+#define MW_EDGE_IN          4.0      // grab area inside the window
+#define MW_CORNER_HANDLE    24.0   // reaches only 12pt into the window so app tab bars stay tappable
 
 typedef NS_OPTIONS(NSUInteger, MWEdge) {
     MWEdgeNone   = 0,
@@ -104,12 +114,12 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic, readwrite) BOOL isFullscreen;
 @property (nonatomic) BOOL closing;
 
-@property (nonatomic) BOOL responsive;
-@property (nonatomic) CGSize sceneSize;
+@property (nonatomic) BOOL responsive;          // scene follows window size
+@property (nonatomic) CGSize sceneSize;         // last size committed to the scene (app orientation space)
 @property (nonatomic) BOOL liveResizing;
 @property (nonatomic) BOOL commitScheduled;
 
-@property (nonatomic) CGRect restoreFrame;
+@property (nonatomic) CGRect restoreFrame;      // frame before going full screen
 @property (nonatomic) CGRect resizeStartFrame;
 @property (nonatomic) CGPoint dragOffset;
 @property (nonatomic) CGSize lastHostSize;
@@ -119,6 +129,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) BOOL portraitLike;
 @property (nonatomic) CGSize legacySceneSize;
 @property (nonatomic) CGFloat titleTextWidth;
+
+// keyboard host view of this app (lives in the shared keyboard window, so we must clean it up ourselves)
+@property (nonatomic, strong) UIView *keyboardHostView;
 
 // remembered position from a previous session
 @property (nonatomic) BOOL hasSavedOrigin;
@@ -135,7 +148,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     if (!self) return nil;
 
     self.backgroundColor = [UIColor clearColor];
-    self.clipsToBounds = NO;
+    self.clipsToBounds = NO;                       // shadow + resize handles live outside the bounds
     self.isOpen = YES;
 
     // Shadow
@@ -155,7 +168,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     // Content container
     UIView *mainView = [[UIView alloc] init];
-    mainView.backgroundColor = [UIColor blackColor];
+    mainView.backgroundColor = [UIColor blackColor];   // any letterbox area stays black
     mainView.clipsToBounds = YES;
     self.mainView = mainView;
 
@@ -277,6 +290,11 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     [self setNeedsLayout];
 }
 
+// Responsive mode (scene resized to the window) only works for apps that really relayout for an
+// arbitrary scene size, i.e. multitasking-capable apps (same rule the original tweak used).
+// Other apps (most iPhone apps) ignore the new scene size, which shows up as cropped content,
+// so they use the legacy mode: whole screen scaled into the window, with aspect-locked resizing.
+// Force either mode per app with the scalemode plist.
 - (BOOL)mw_resolveResponsiveMode {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
     id val = self.bundleIdentifier ? prefs[self.bundleIdentifier] : nil;
@@ -288,19 +306,6 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         if ([app respondsToSelector:@selector(isMedusaCapable)]) return [app isMedusaCapable];
     }
     return NO;
-}
-
-// Height/width of the app content (legacy mode), in window orientation space.
-- (CGFloat)mw_legacyAspect {
-    if (!self.sceneInfoValid) {
-        self.portraitLike = [self contentViewOrientation] <= 2;
-        self.legacySceneSize = [self contentViewFrame].size;
-        self.sceneInfoValid = YES;
-    }
-    CGSize s = self.legacySceneSize;
-    if (!self.portraitLike) s = CGSizeMake(s.height, s.width);
-    if (s.width < 1 || s.height < 1) return 844.0 / 390.0;
-    return s.height / s.width;
 }
 
 - (CGRect)mw_initialFrame {
@@ -315,9 +320,6 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     if (MWLoadFrame(self.bundleIdentifier, &saved)) {
         CGFloat sw = MAX(saved.size.width, MW_MIN_WINDOW_W);
         CGFloat sh = MAX(saved.size.height, MW_MIN_WINDOW_H);
-        if (!self.responsive) {                       // legacy: keep the screen aspect ratio
-            sh = round(sw * [self mw_legacyAspect]) + MW_TITLEBAR_H;
-        }
         self.hasSavedOrigin = YES;
         self.savedOrigin = saved.origin;
         return CGRectMake(saved.origin.x, saved.origin.y, sw, sh);
@@ -423,6 +425,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.titleBar.frame = CGRectMake(0, 0, w, titleH);
     self.titleBlur.frame = self.titleBar.bounds;
     self.titleSeparator.frame = CGRectMake(0, titleH - px, w, px);
+    // Full screen: the app gets the whole window and the (translucent) title bar floats over it,
+    // so a full-screen window is a pixel-exact 1:1 of the screen (no black bars, nothing scaled).
     if (self.isFullscreen) {
         self.mainView.frame = b;
     } else {
@@ -436,8 +440,10 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
                                                            cornerRadius:self.isFullscreen ? 0 : MW_CORNER_RADIUS]);
 
     if (self.liveResizing) {
+        // Smooth: only stretch the existing content while the finger is down, commit the real
+        // scene size at a throttled rate.
         [self mw_layoutContentCommit:NO];
-        if (self.responsive) [self mw_scheduleCommit];
+        if (self.responsive) [self mw_scheduleCommit];   // legacy mode never touches the scene size
     } else {
         [self mw_layoutContentCommit:YES];
     }
@@ -451,6 +457,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.minButton.frame   = CGRectMake(MW_LIGHT_LEFT + (MW_LIGHT_D + MW_LIGHT_GAP), y, MW_LIGHT_D, MW_LIGHT_D);
     self.maxButton.frame   = CGRectMake(MW_LIGHT_LEFT + 2 * (MW_LIGHT_D + MW_LIGHT_GAP), y, MW_LIGHT_D, MW_LIGHT_D);
 
+    // Space left for icon + title. Traffic lights always keep their place; the title degrades
+    // gracefully (icon + title -> icon only -> nothing) instead of overlapping/clipping.
     CGFloat leftEdge = CGRectGetMaxX(self.maxButton.frame) + 14.0;
     CGFloat rightEdge = w - 14.0;
     CGFloat avail = rightEdge - leftEdge;
@@ -477,8 +485,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGFloat textW = self.titleTextWidth;
     CGFloat tw = MIN(textW, avail - MW_ICON_SIZE - MW_ICON_TEXT_GAP);
     CGFloat groupW = MW_ICON_SIZE + MW_ICON_TEXT_GAP + tw;
-    CGFloat x = floor((w - groupW) / 2.0);
-    x = MAX(leftEdge, MIN(x, rightEdge - groupW));
+    CGFloat x = floor((w - groupW) / 2.0);                       // prefer true center
+    x = MAX(leftEdge, MIN(x, rightEdge - groupW));               // but never over the buttons
 
     self.iconView.frame = CGRectMake(x, iconY, MW_ICON_SIZE, MW_ICON_SIZE);
     self.titleLabel.frame = CGRectMake(x + MW_ICON_SIZE + MW_ICON_TEXT_GAP, textY, tw, textH);
@@ -488,7 +496,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
     CGFloat o = MW_EDGE_OUT, i = MW_EDGE_IN, c = MW_CORNER_HANDLE;
-    CGFloat cornerReach = c - o;
+    CGFloat cornerReach = c - o;   // how far a corner handle reaches into the window
 
     for (MWResizeHandle *hd in self.handles) {
         hd.hidden = self.isFullscreen;
@@ -516,6 +524,12 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 #pragma mark - Content layout (responsive)
 
+// Fits the hosted app into mainView. Never crops.
+//  responsive: scene frame = window content size (never smaller than MW_MIN_LOGICAL_*; below that the
+//              app lays out at the minimum and is scaled down uniformly).
+//  legacy:     scene frame untouched; whole screen scaled uniformly into the window (aspect-fit,
+//              centered; the window itself is aspect-locked while resizing so there are no bars).
+// `commit == NO` only re-fits the transform (cheap, used every frame while the finger is down).
 - (void)mw_layoutContentCommit:(BOOL)commit {
     UIView *cv = self.contentView;
     if (!cv) return;
@@ -562,6 +576,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         pos = CGPointMake((area.width - viewSize.width * sx) / 2.0, (area.height - viewSize.height * sy) / 2.0);
     }
 
+    // Only touch the layer when something changed: setting bounds makes the scene container
+    // re-layout its remote host views, which is what makes resizing stutter.
     if (!CGPointEqualToPoint(cv.layer.anchorPoint, CGPointZero)) cv.layer.anchorPoint = CGPointZero;
     if (!CGSizeEqualToSize(cv.bounds.size, viewSize) || !CGPointEqualToPoint(cv.bounds.origin, CGPointZero))
         cv.bounds = CGRectMake(0, 0, viewSize.width, viewSize.height);
@@ -584,39 +600,71 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 #pragma mark - Layer Updates
 
+// Shared window that shows the keyboard layer of whichever windowed app is typing.
+static MWPassthroughWindow *MWKeyboardWindow(void) {
+    static MWPassthroughWindow *kbWindow = nil;
+    if (!kbWindow) {
+        kbWindow = [[MWPassthroughWindow alloc] initWithNoRotation];
+        kbWindow.frame = [UIScreen mainScreen].bounds;
+        kbWindow.backgroundColor = [UIColor clearColor];
+        kbWindow.windowLevel = UIWindowLevelAlert + 1000;
+        kbWindow.hidden = NO;
+    }
+    return kbWindow;
+}
+
 - (void)updateLayers {
-    if (!self.isOpen) return;
+    // All UIKit work on the main thread only (layer notifications can arrive from FrontBoard queues)
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateLayers]; });
+        return;
+    }
+    if (!self.isOpen || self.closing) return;
     if (!self.scene) return;
 
-    for (UIView *sub in [self.contentView subviews]) {
+    for (UIView *sub in [[self.contentView subviews] copy]) {
         [sub removeFromSuperview];
+    }
+    // The keyboard host view of the previous layer set is stale now (keyboard closed or replaced).
+    // Leaving it behind in the shared keyboard window keeps a dead layer host alive.
+    if (self.keyboardHostView) {
+        [self.keyboardHostView removeFromSuperview];
+        self.keyboardHostView = nil;
     }
 
     if (![self.scene respondsToSelector:@selector(layerManager)]) return;
     id layerManager = [self.scene layerManager];
-    NSArray *layers = [layerManager layers];
+    NSArray *layers = [[layerManager layers] copy];       // snapshot: the manager may mutate while we iterate
     if (!layers) return;
     if (![self.contentView respondsToSelector:@selector(_createHostViewForLayer:)]) return;
 
     for (id layer in layers) {
-        UIView *hostView = [(id)self.contentView _createHostViewForLayer:layer];
+        UIView *hostView = nil;
+        @try {
+            hostView = [(id)self.contentView _createHostViewForLayer:layer];
+        } @catch (NSException *e) {
+            NSLog(@"[MilkyWayReborn] _createHostViewForLayer failed: %@", e);
+        }
         if (!hostView) continue;
 
         NSString *className = NSStringFromClass([hostView class]);
 
         if ([className isEqualToString:@"_UIExternalSceneLayerHostView"]) {
-            static MWPassthroughWindow *kbWindow = nil;
-            if (!kbWindow) {
-                kbWindow = [[MWPassthroughWindow alloc] initWithNoRotation];
-                kbWindow.frame = [UIScreen mainScreen].bounds;
-                kbWindow.backgroundColor = [UIColor clearColor];
-                kbWindow.windowLevel = UIWindowLevelAlert + 1000;
-                kbWindow.hidden = NO;
-            }
-            for (UIView *sub in kbWindow.subviews) {
+            MWPassthroughWindow *kbWindow = MWKeyboardWindow();
+            for (UIView *sub in [kbWindow.subviews copy]) {
                 [sub removeFromSuperview];
             }
-            [kbWindow addSubview:hostView];
+            // UIKit asserts inside -[_UISceneKeyboardProxyLayerForwardingPresentationScene
+            // presentationView:didMoveToWindow:] if the keyboard presentation view lands in a window
+            // while its proxy scene is mid-update (seen when the keyboard layer is being detached).
+            // That exception used to take SpringBoard down (safe mode), so never let it escape.
+            @try {
+                [kbWindow addSubview:hostView];
+                self.keyboardHostView = hostView;
+            } @catch (NSException *e) {
+                NSLog(@"[MilkyWayReborn] keyboard host view rejected: %@", e);
+                [hostView removeFromSuperview];
+            }
         } else {
             // bounds (not frame): contentView carries a scale transform
             hostView.frame = self.contentView.bounds;
@@ -656,7 +704,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     x = MAX(0, MIN(x, hs.width - s.width));
     y = MAX(top, MIN(y, hs.height - s.height - 20.0));
     self.frame = CGRectMake(x, y, s.width, s.height);
-    if (self.hasSavedOrigin) {
+    if (self.hasSavedOrigin) {                       // same place as last time (kept on screen)
         self.frame = CGRectMake(self.savedOrigin.x, self.savedOrigin.y, s.width, s.height);
         self.center = [self mw_clampedCenter:self.center];
     }
@@ -697,7 +745,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGSize s = self.bounds.size;
     CGSize hs = host.bounds.size;
     CGFloat top = host.safeAreaInsets.top;
-    CGFloat keep = 96.0;
+    CGFloat keep = 96.0;                                        // always keep this much reachable
 
     CGFloat ox = center.x - s.width / 2.0;
     CGFloat oy = center.y - s.height / 2.0;
@@ -792,39 +840,6 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     return CGRectMake(left, top, right - left, bottom - top);
 }
 
-// Legacy (non-responsive) apps: the window keeps the screen's aspect ratio while resizing, so the
-// scaled app always fills the window exactly (no black bars, nothing cropped).
-- (CGRect)mw_frameByResizingLocked:(CGRect)start edges:(MWEdge)edges translation:(CGPoint)t {
-    UIView *host = self.superview;
-    CGRect hb = host.bounds;
-    CGFloat safeTop = host.safeAreaInsets.top;
-    CGFloat r = [self mw_legacyAspect];
-    CGFloat titleH = MW_TITLEBAR_H;
-
-    BOOL horizontal = (edges & (MWEdgeLeft | MWEdgeRight)) != 0;
-    CGFloat desiredW;
-    if (horizontal) {
-        desiredW = (edges & MWEdgeLeft) ? start.size.width - t.x : start.size.width + t.x;
-    } else {
-        CGFloat desiredH = start.size.height + ((edges & MWEdgeTop) ? -t.y : t.y);
-        desiredW = (desiredH - titleH) / r;
-    }
-
-    CGFloat anchorX = (edges & MWEdgeLeft) ? CGRectGetMaxX(start) : CGRectGetMinX(start);
-    CGFloat anchorY = (edges & MWEdgeTop)  ? CGRectGetMaxY(start) : CGRectGetMinY(start);
-    CGFloat maxW = (edges & MWEdgeLeft) ? anchorX - CGRectGetMinX(hb) : CGRectGetMaxX(hb) - anchorX;
-    CGFloat maxH = (edges & MWEdgeTop)  ? anchorY - (CGRectGetMinY(hb) + safeTop) : CGRectGetMaxY(hb) - anchorY;
-
-    CGFloat minW = MAX(MW_MIN_WINDOW_W, (MW_MIN_WINDOW_H - titleH) / r);
-    CGFloat hi = MAX(minW, MIN(maxW, (maxH - titleH) / r));
-    CGFloat w = round(MAX(minW, MIN(desiredW, hi)));
-    CGFloat h = round(w * r + titleH);
-
-    CGFloat x = (edges & MWEdgeLeft) ? anchorX - w : anchorX;
-    CGFloat y = (edges & MWEdgeTop)  ? anchorY - h : anchorY;
-    return CGRectMake(x, y, w, h);
-}
-
 - (void)resizePanAction:(UIPanGestureRecognizer *)gesture {
     if (self.isFullscreen || self.closing || !self.superview) return;
     MWResizeHandle *handle = (MWResizeHandle *)gesture.view;
@@ -838,9 +853,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
         case UIGestureRecognizerStateChanged: {
             CGPoint t = [gesture translationInView:self.superview];
-            self.frame = self.responsive
-                ? [self mw_frameByResizing:self.resizeStartFrame edges:handle.edges translation:t]
-                : [self mw_frameByResizingLocked:self.resizeStartFrame edges:handle.edges translation:t];
+            // Free resize for every app. Content is never cropped: responsive apps relayout,
+            // the others are aspect-fit (see mw_layoutContentCommit:).
+            self.frame = [self mw_frameByResizing:self.resizeStartFrame edges:handle.edges translation:t];
             break;
         }
 
@@ -900,7 +915,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         self.frame = target;
         self.chromeView.layer.cornerRadius = radius;
         self.layer.shadowOpacity = shadow;
-        [self layoutIfNeeded];
+        [self layoutIfNeeded];      // runs layout inside the animation -> chrome, content & shadow animate together
     };
 
     if (animated) {
@@ -932,7 +947,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGAffineTransform t = [self mw_dockTransformToward:target];
 
     void (^finish)(BOOL) = ^(BOOL finished) {
-        if (!self.isMinimized) return;
+        if (!self.isMinimized) return;           // restored while animating
         self.hidden = YES;
         self.transform = CGAffineTransformIdentity;
         self.alpha = 1;
@@ -963,7 +978,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     self.hidden = NO;
     [self mw_bringToFront];
-    [self updateLayers];
+    [self updateLayers];                        // layers were not tracked while hidden
 
     if (animated) {
         self.alpha = 0;
@@ -984,7 +999,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)closeButtonAction:(id)sender {
     if (self.closing) return;
-    [self mw_saveFrame];
+    [self mw_saveFrame];                             // remember size/position for the next "Open in Window"
     self.closing = YES;
     self.userInteractionEnabled = NO;
 
@@ -1008,6 +1023,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             [self.processAssertion invalidate];
         self.processAssertion = nil;
     }
+    // Note: static assertion dict cleaned up by Tweak.x _didExitWithContext hook
 
     // Stop keep-alive timer
     [MWSceneHelper stopKeepAliveForBundleID:self.bundleIdentifier];
@@ -1028,6 +1044,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     [MWPassthroughWindow removeWindowedId:self.bundleIdentifier];
 
     [[MWDock sharedDock] removeWindow:self];
+
+    [self.keyboardHostView removeFromSuperview];
+    self.keyboardHostView = nil;
 
     // Invalidate the container to prevent dealloc crash
     if ([self.contentView respondsToSelector:@selector(invalidate)]) {
