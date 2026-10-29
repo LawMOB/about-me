@@ -1,0 +1,47 @@
+name: Build MiniStage
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies (ldid, dpkg)
+        run: brew install ldid dpkg
+
+      - name: Install Theos (roothide fork)
+        run: |
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      # Optional: newer SDK than the one bundled with the runner's Xcode.
+      # Uncomment if the build complains about a missing/old iOS SDK.
+      # - name: Download iOS SDKs
+      #   run: |
+      #     git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos-sdks"
+      #     cp -R "$HOME"/theos-sdks/*.sdk "$HOME/theos/sdks/"
+
+      - name: Build (roothide .deb)
+        run: |
+          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+
+      - name: Show output
+        run: ls -la packages/
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniStage-roothide-deb
+          path: packages/*.deb
+          if-no-files-found: error
+          
