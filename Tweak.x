@@ -427,7 +427,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
         vc.view.backgroundColor = [UIColor clearColor];
     }
 
-    window.windowLevel = UIWindowLevelAlert - 1;
+    window.windowLevel = UIWindowLevelAlert + 500;   // above system overlays so the sidebar line wins inside apps (keyboard window is +1000)
     [MWPassthroughWindow setSharedInstance:window];
     window.hidden = NO;
     MW_LOG(@"Passthrough window created");
