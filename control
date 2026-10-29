@@ -1,0 +1,9 @@
+Package: com.milkyway.macos
+Name: MilkyWay MacOS Style
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Windowed multitasking for iOS 17-18 and 26. A modern rewrite of MilkyWay MacOS Style by flawmob.
+Maintainer: MilkyWay MacOS Style
+Author: MilkyWay MacOS Style
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
