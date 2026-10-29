@@ -1,6 +1,7 @@
 #import "MWPassthroughWindow.h"
 #import "MWWindowView.h"
 #import "MWDock.h"
+#import "MWSidebar.h"
 
 static MWPassthroughWindow *_sharedInstance = nil;
 static NSMutableArray *_windowedIDs = nil;
@@ -162,8 +163,12 @@ static MWPassthroughWindow *_keyboardWindow = nil;
     return (UIView *)window;
 }
 
+// Called from the FBSceneLayerManager _setLayers: hook, i.e. while FrontBoard / the scene container are
+// still in the middle of their own update. Rebuilding host views right there (and several times in a
+// row, e.g. when the keyboard opens/closes) tears views down underneath the container, so defer to the
+// next run loop turn and coalesce bursts into a single rebuild.
 + (void)notifyUpdateLayers {
-    static BOOL pending = NO;
+    static BOOL pending = NO;                       // main thread only
 
     void (^schedule)(void) = ^{
         if (pending) return;
@@ -184,6 +189,18 @@ static MWPassthroughWindow *_keyboardWindow = nil;
     else dispatch_async(dispatch_get_main_queue(), schedule);
 }
 
++ (MWWindowView *)windowViewForBundleID:(NSString *)bundleID {
+    UIView *rootView = [self hostView];
+    if (!rootView || !bundleID) return nil;
+    for (UIView *subview in rootView.subviews) {
+        if ([subview isKindOfClass:[MWWindowView class]] &&
+            [[(MWWindowView *)subview bundleIdentifier] isEqualToString:bundleID]) {
+            return (MWWindowView *)subview;
+        }
+    }
+    return nil;
+}
+
 + (void)notifyHostBoundsChanged {
     UIView *rootView = [self hostView];
     if (!rootView) return;
@@ -194,6 +211,7 @@ static MWPassthroughWindow *_keyboardWindow = nil;
         }
     }
     [[MWDock sharedDock] hostBoundsDidChange];
+    [[MWSidebar sharedSidebar] hostBoundsDidChange];
 }
 
 @end
