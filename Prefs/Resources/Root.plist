@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>A thin line on the screen edge. Swipe it inwards (or tap it) to open the panel, then tap an app to open it in a window.</string>
+			<string>A thin line on the screen edge. Swipe it inwards (away from the screen edge) to open the panel, then tap an app to open it in a window.</string>
 			<key>label</key>
 			<string>Edge sidebar</string>
 		</dict>
