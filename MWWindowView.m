@@ -3,11 +3,13 @@
 #import "MWBackgrounderManager.h"
 #import "MWPassthroughWindow.h"
 #import "MWDock.h"
+#import "MWSidebar.h"
+#import "MWPrefs.h"
 #import <QuartzCore/QuartzCore.h>
 
-// Per-app mode: { "<bundle id>" = true; } -> responsive (scene is resized to the window)
-//               { "<bundle id>" = false; } -> legacy (whole screen scaled into the window)
-// No entry: responsive only if the app is multitasking capable, otherwise legacy.
+// Per-app override (optional): { "<bundle id>" = true; }  -> responsive (scene is resized to the window)
+//                              { "<bundle id>" = false; } -> scaled (stretch/fit, see Settings)
+// Without an entry the global "Window content mode" from Settings decides (see MWPrefs.h).
 #define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
 // Remembered window frame per app (so re-opening an app restores its size/position)
 #define FRAMES_PLIST     @"/var/mobile/Library/Preferences/com.milkyway.reborn.windowframes.plist"
@@ -22,12 +24,13 @@ static NSMutableDictionary *MWFrameStore(void) {
 }
 
 static void MWSaveFrame(NSString *bundleID, CGRect frame) {
-    if (!bundleID.length) return;
+    if (!bundleID.length || ![MWPrefs rememberFrames]) return;
     MWFrameStore()[bundleID] = NSStringFromCGRect(frame);
     [MWFrameStore() writeToFile:FRAMES_PLIST atomically:YES];
 }
 
 static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
+    if (![MWPrefs rememberFrames]) return NO;
     NSString *s = bundleID ? MWFrameStore()[bundleID] : nil;
     if (![s isKindOfClass:[NSString class]]) return NO;
     CGRect r = CGRectFromString(s);
@@ -114,7 +117,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic, readwrite) BOOL isFullscreen;
 @property (nonatomic) BOOL closing;
 
-@property (nonatomic) BOOL responsive;          // scene follows window size
+@property (nonatomic) BOOL responsive;          // scene follows window size (app relayouts)
+@property (nonatomic) BOOL stretchToFill;       // scaled modes: YES = fill the window, NO = aspect-fit
 @property (nonatomic) CGSize sceneSize;         // last size committed to the scene (app orientation space)
 @property (nonatomic) BOOL liveResizing;
 @property (nonatomic) BOOL commitScheduled;
@@ -272,7 +276,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.bundleIdentifier = identifier;
     self.contentView = contentView;
     self.scene = scene;
-    self.responsive = [self mw_resolveResponsiveMode];
+    [self mw_resolveMode];
     self.iconView.image = MWIconForBundleID(identifier);
 
     // Top-left anchored so bounds + transform fully describe the content geometry
@@ -290,22 +294,35 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     [self setNeedsLayout];
 }
 
-// Responsive mode (scene resized to the window) only works for apps that really relayout for an
-// arbitrary scene size, i.e. multitasking-capable apps (same rule the original tweak used).
-// Other apps (most iPhone apps) ignore the new scene size, which shows up as cropped content,
-// so they use the legacy mode: whole screen scaled into the window, with aspect-locked resizing.
-// Force either mode per app with the scalemode plist.
-- (BOOL)mw_resolveResponsiveMode {
-    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
-    id val = self.bundleIdentifier ? prefs[self.bundleIdentifier] : nil;
-    if (val) return [val boolValue];
+// Decides how the app follows the window size.
+//  Responsive: the scene is resized to the window and the app relayouts. Only apps that really support
+//              arbitrary sizes do this; others ignore it, which shows up as cropped content.
+//  Stretch:    the whole screen is scaled to fill the window (no bars, never cropped).
+//  Fit:        like stretch but uniform; black bars when the window has another shape than the screen.
+// Auto = Responsive for multitasking-capable apps (same rule the original tweak used), Stretch otherwise.
+// Settings -> "Window content mode" picks the global mode; the scalemode plist can override one app.
+- (void)mw_resolveMode {
+    MWWindowMode mode = [MWPrefs windowMode];
+    BOOL responsive = NO;
+    BOOL stretch = (mode != MWWindowModeFit);
 
-    Class sbAppCtrl = NSClassFromString(@"SBApplicationController");
-    if (sbAppCtrl && self.bundleIdentifier) {
-        SBApplication *app = [[sbAppCtrl sharedInstance] applicationWithBundleIdentifier:self.bundleIdentifier];
-        if ([app respondsToSelector:@selector(isMedusaCapable)]) return [app isMedusaCapable];
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
+    id override = self.bundleIdentifier ? prefs[self.bundleIdentifier] : nil;
+
+    if (override) {
+        responsive = [override boolValue];
+    } else if (mode == MWWindowModeResponsive) {
+        responsive = YES;
+    } else if (mode == MWWindowModeAuto) {
+        Class sbAppCtrl = NSClassFromString(@"SBApplicationController");
+        if (sbAppCtrl && self.bundleIdentifier) {
+            SBApplication *app = [[sbAppCtrl sharedInstance] applicationWithBundleIdentifier:self.bundleIdentifier];
+            if ([app respondsToSelector:@selector(isMedusaCapable)]) responsive = [app isMedusaCapable];
+        }
     }
-    return NO;
+    self.responsive = responsive;
+    self.stretchToFill = stretch;
+    self.mainView.backgroundColor = (responsive || stretch) ? [UIColor systemBackgroundColor] : [UIColor blackColor];
 }
 
 - (CGRect)mw_initialFrame {
@@ -527,8 +544,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 // Fits the hosted app into mainView. Never crops.
 //  responsive: scene frame = window content size (never smaller than MW_MIN_LOGICAL_*; below that the
 //              app lays out at the minimum and is scaled down uniformly).
-//  legacy:     scene frame untouched; whole screen scaled uniformly into the window (aspect-fit,
-//              centered; the window itself is aspect-locked while resizing so there are no bars).
+//  stretch:    scene frame untouched; whole screen scaled to fill the window (no bars, never cropped).
+//  fit:        scene frame untouched; whole screen scaled uniformly, centered (black bars if needed).
 // `commit == NO` only re-fits the transform (cheap, used every frame while the finger is down).
 - (void)mw_layoutContentCommit:(BOOL)commit {
     UIView *cv = self.contentView;
@@ -568,7 +585,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     CGFloat sx, sy;
     CGPoint pos = CGPointZero;
-    if (self.responsive) {
+    if (self.responsive || self.stretchToFill) {
         sx = area.width / viewSize.width;
         sy = area.height / viewSize.height;
     } else {
@@ -681,6 +698,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     if (!host) return;
     [host bringSubviewToFront:self];
     [[MWDock sharedDock] raise];
+    [[MWSidebar sharedSidebar] raise];
 }
 
 #pragma mark - Presentation
