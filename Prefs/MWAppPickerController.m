@@ -44,8 +44,13 @@
     NSMutableArray *apps = [NSMutableArray array];
     @try {
         Class wsClass = NSClassFromString(@"LSApplicationWorkspace");
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         id ws = [wsClass performSelector:NSSelectorFromString(@"defaultWorkspace")];
         NSArray *proxies = [ws performSelector:NSSelectorFromString(@"allInstalledApplications")];
+#pragma clang diagnostic pop
+
         for (id proxy in proxies) {
             NSString *bid = [proxy valueForKey:@"applicationIdentifier"];
             NSString *name = [proxy valueForKey:@"localizedName"];
