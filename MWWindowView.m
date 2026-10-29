@@ -324,11 +324,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     } else if (mode == MWWindowModeResponsive) {
         responsive = YES;
     } else if (mode == MWWindowModeAuto) {
-        Class sbAppCtrl = NSClassFromString(@"SBApplicationController");
-        if (sbAppCtrl && self.bundleIdentifier) {
-            SBApplication *app = [[sbAppCtrl sharedInstance] applicationWithBundleIdentifier:self.bundleIdentifier];
-            if ([app respondsToSelector:@selector(isMedusaCapable)]) responsive = [app isMedusaCapable];
-        }
+        // Every app follows the window size (like a browser's desktop mode): no side bars, the app
+        // relayouts to the window. Per-app opt-out stays possible with the scalemode plist (false).
+        responsive = YES;
     }
     self.responsive = responsive;
     self.stretchToFill = stretch;
