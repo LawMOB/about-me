@@ -21,10 +21,10 @@
 
 - (void)setForeground:(NSString *)bundleID enabled:(BOOL)enabled {
     if (!bundleID) return;
+    // keep the list free of duplicates so a single "disable" really releases the app
+    [self.foregroundBundleIDs removeObject:bundleID];
     if (enabled)
         [self.foregroundBundleIDs addObject:bundleID];
-    else
-        [self.foregroundBundleIDs removeObject:bundleID];
 }
 
 - (BOOL)isForeground:(NSString *)bundleID {
@@ -34,10 +34,9 @@
 
 - (void)setForegroundSceneID:(NSString *)sceneID enabled:(BOOL)enabled {
     if (!sceneID) return;
+    [self.foregroundSceneIDs removeObject:sceneID];
     if (enabled)
         [self.foregroundSceneIDs addObject:sceneID];
-    else
-        [self.foregroundSceneIDs removeObject:sceneID];
 }
 
 - (BOOL)isForegroundScene:(NSString *)sceneID {
