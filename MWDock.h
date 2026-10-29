@@ -1,20 +1,8 @@
 #import "MWHeaders.h"
 
-@class MWWindowView;
+// The floating dock was removed: minimized windows are restored from the edge sidebar.
+// Only the shared helpers live here now.
 
 UIImage *MWIconForBundleID(NSString *bundleID);
 
 void MWSetShadowPath(CALayer *layer, UIBezierPath *path);
-
-@interface MWDock : UIView
-
-+ (instancetype)sharedDock;
-
-- (CGPoint)addWindow:(MWWindowView *)window;
-- (void)removeWindow:(MWWindowView *)window;
-- (CGPoint)centerForWindow:(MWWindowView *)window;
-
-- (void)raise;
-- (void)hostBoundsDidChange;
-
-@end
