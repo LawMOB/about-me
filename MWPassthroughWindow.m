@@ -205,6 +205,19 @@ static MWPassthroughWindow *_keyboardWindow = nil;
     return nil;
 }
 
++ (MWWindowView *)windowViewForScene:(id)scene {
+    UIView *rootView = [self hostView];
+    if (!rootView || !scene) return nil;
+    NSString *sid = [scene respondsToSelector:@selector(identifier)] ? [scene identifier] : nil;
+    for (UIView *subview in rootView.subviews) {
+        if (![subview isKindOfClass:[MWWindowView class]]) continue;
+        MWWindowView *w = (MWWindowView *)subview;
+        if (w.scene == scene) return w;
+        if (sid.length && w.bundleIdentifier.length && [sid containsString:w.bundleIdentifier]) return w;
+    }
+    return nil;
+}
+
 + (NSArray<NSString *> *)minimizedBundleIDs {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     UIView *rootView = [self hostView];
