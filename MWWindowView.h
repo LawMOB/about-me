@@ -22,7 +22,8 @@
 
 - (void)setDisplayTitle:(NSString *)title;
 
-- (void)updateContentViewFrame:(CGRect)frame;
+- (BOOL)updateContentViewFrame:(CGRect)frame;
+- (BOOL)mw_enforcedSceneFrameForOrientation:(NSUInteger)orientation frame:(CGRect *)out;
 - (void)updateLayers;
 - (NSUInteger)contentViewOrientation;
 - (CGRect)contentViewFrame;
