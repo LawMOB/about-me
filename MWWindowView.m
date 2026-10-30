@@ -134,6 +134,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) BOOL sceneResizeFailed;   // scene refused to follow -> this window uses full-screen scaling
 @property (nonatomic) BOOL verifyScheduled;
 @property (nonatomic) BOOL settleScheduled;
+@property (nonatomic) CGSize remoteSize;      // scene size the app has really acknowledged (what its layer shows)
+@property (nonatomic) BOOL ackPending;        // a newer scene size was sent, app has not confirmed it yet
 @property (nonatomic) NSInteger verifyFailures;
 @property (nonatomic) BOOL liveResizing;
 @property (nonatomic) BOOL commitScheduled;
@@ -450,7 +452,16 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         [inv invoke];
 
         if ([self.scene respondsToSelector:@selector(updateSettings:withTransitionContext:completion:)])
-            [self.scene updateSettings:mutableSettings withTransitionContext:nil completion:nil];
+        {
+            // The completion fires once the app has processed the new frame. Until then its layer still shows
+            // the OLD size, so the content must be drawn for the old size (see mw_layoutContentCommit:).
+            __weak typeof(self) weakSelf = self;
+            CGSize want = frame.size;
+            id done = ^(id unused) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf mw_sceneAcknowledged:want]; });
+            };
+            [self.scene updateSettings:mutableSettings withTransitionContext:nil completion:done];
+        }
         else if ([self.scene respondsToSelector:@selector(updateSettings:withTransitionContext:)])
             [self.scene updateSettings:mutableSettings withTransitionContext:nil];
     } @catch (NSException *e) { return NO; }
@@ -470,6 +481,14 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGSize l = pl ? v : CGSizeMake(v.height, v.width);
     *out = CGRectMake(0, 0, l.width, l.height);
     return YES;
+}
+
+- (void)mw_sceneAcknowledged:(CGSize)size {
+    if (fabs(self.sceneSize.width - size.width) > 1.0 || fabs(self.sceneSize.height - size.height) > 1.0) return;
+    if (!self.ackPending && CGSizeEqualToSize(self.remoteSize, size)) return;
+    self.remoteSize = size;
+    self.ackPending = NO;
+    [self setNeedsLayout];
 }
 
 // After a resize ends: give the app a moment, then rebuild the layer host views once so no stale
@@ -668,6 +687,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     }
     BOOL portraitLike = self.portraitLike;
     CGSize sceneSize;
+    BOOL pendingAck = NO;
 
     if (self.responsive) {
         if (commit || self.sceneSize.width < 1 || self.sceneSize.height < 1) {
@@ -685,14 +705,30 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             // apps with animated sheets/bars (YT Music player) stuck in a half-way state.
             BOOL tiny = self.liveResizing && self.sceneSize.width > 1 && dw < 6.0 && dh < 6.0;
             if (!tiny && (dw > 0.5 || dh > 0.5)) {
+                if (self.remoteSize.width < 1) self.remoteSize = [self contentViewFrame].size;   // what the app shows now
                 self.visualSize = visual;       // set first: the FBScene hook reads it
                 self.sceneSize = logical;
+                self.ackPending = !(fabs(self.remoteSize.width - logical.width) < 1.0 && fabs(self.remoteSize.height - logical.height) < 1.0);
                 [self updateContentViewFrame:CGRectMake(0, 0, logical.width, logical.height)];
+                if (self.ackPending) {
+                    // Safety net: if the app never confirms, trust the requested size after a while.
+                    __weak typeof(self) weakSelf = self;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                        MWWindowView *s = weakSelf;
+                        if (s && s.ackPending) [s mw_sceneAcknowledged:s.sceneSize];
+                    });
+                }
             }
             if (!self.liveResizing) [self mw_scheduleSettle];
             [self mw_scheduleVerify];
         }
         sceneSize = self.sceneSize;
+        // App has not applied the new size yet: draw its current (old) layout stretched over the window,
+        // so the window is always filled (no tiny UI with black around it) until it re-lays out.
+        if (self.ackPending && self.remoteSize.width > 1 && self.remoteSize.height > 1) {
+            sceneSize = self.remoteSize;
+            pendingAck = YES;
+        }
     } else {
         sceneSize = self.legacySceneSize;
     }
@@ -703,7 +739,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
     CGFloat sx, sy;
     CGPoint pos = CGPointZero;
-    if (self.responsive && !self.liveResizing) {
+    if (self.responsive && !self.liveResizing && !pendingAck) {
         // Settled: uniform scale, centered -> never distorted, never cropped (the scene shape matches
         // the window to within rounding, so there are no visible bars).
         sx = sy = MIN(area.width / viewSize.width, area.height / viewSize.height);
@@ -859,18 +895,6 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     [self layoutIfNeeded];
 
     [self mw_bringToFront];
-
-    // The app still shows its old (full-screen) layout for a moment after the scene is resized. Keep the
-    // content hidden until it has re-laid out at the window size, then fade it in already filling the window.
-    if (self.responsive) {
-        self.scaleView.alpha = 0;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 380 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            MWWindowView *s = weakSelf;
-            if (!s) return;
-            [UIView animateWithDuration:0.15 animations:^{ s.scaleView.alpha = 1; }];
-        });
-    }
 
     self.alpha = 0;
     self.transform = CGAffineTransformMakeScale(0.94, 0.94);
