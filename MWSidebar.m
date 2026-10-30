@@ -4,6 +4,8 @@
 #import "MWPassthroughWindow.h"
 #import <QuartzCore/QuartzCore.h>
 
+#define MWS_LOG(fmt, ...) NSLog(@"[MiniStage][Sidebar] " fmt, ##__VA_ARGS__)
+
 // Touch area on the screen edge (bigger than the visible line so it is easy to grab; not scaled)
 // The touch zone hugs the visible line (small padding only) - swiping next to the line does nothing
 #define MW_ZONE_W        28.0
@@ -47,6 +49,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _start = [self mw_point:[touches anyObject]];
     _maxInward = 0;
     _fired = NO;
+    MWS_LOG(@"zone touchesBegan at %@", NSStringFromCGPoint(_start));
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_fired) return;
@@ -64,6 +67,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 // The system can cancel touches that start right on the screen edge: keep a swipe that already started.
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    MWS_LOG(@"zone touchesCancelled (maxInward %.1f)", _maxInward);
     if (_fired) return;
     if (_maxInward > 2.0) { _fired = YES; if (self.onSwipe) self.onSwipe(); }
 }
@@ -76,6 +80,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 @implementation MWSidebarBackdrop
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    MWS_LOG(@"backdrop touch -> close");
     if (self.onTouch) self.onTouch();
 }
 @end
@@ -120,14 +125,18 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     __weak MWSidebar *weakSelf = self;
 
     _backdrop = [[MWSidebarBackdrop alloc] init];
-    _backdrop.backgroundColor = [UIColor clearColor];
+    // Same reason as the zone: a clear backdrop does not catch taps over a foreground app.
+    // A light dim doubles as the "tap anywhere to close" cue.
+    _backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.12];
     _backdrop.hidden = YES;
     _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _backdrop.onTouch = ^{ [weakSelf closeAnimated:YES]; };
     [self addSubview:_backdrop];
 
     _zone = [[MWSidebarZone alloc] init];
-    _zone.backgroundColor = [UIColor clearColor];
+    // Fully transparent pixels are not routed to us while an app is in front (touches fall through to
+    // the app). A near-invisible fill makes the whole zone a real touch target.
+    _zone.backgroundColor = [UIColor colorWithWhite:0 alpha:0.02];
     _zone.onSwipe = ^{ [weakSelf openAnimated:YES]; };
     _zone.hostPoint = ^CGPoint(UITouch *t) { return [weakSelf mw_hostPointForTouch:t]; };
     _zone.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -400,7 +409,9 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     if (_panelHeight < 1) return;                           // nothing to show
 
     _opened = YES;
+    MWS_LOG(@"open");
     _zoneWindow.hidden = YES;
+    _backdrop.alpha = 0;
     _backdrop.hidden = NO;
     _panel.hidden = NO;
     [self raise];
@@ -412,6 +423,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _panel.alpha = 0;
 
     void (^show)(void) = ^{
+        self->_backdrop.alpha = 1;
         self->_panel.transform = CGAffineTransformIdentity;
         self->_panel.alpha = 1;
     };
@@ -426,16 +438,18 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 - (void)closeAnimated:(BOOL)animated {
     if (!_opened) return;
     _opened = NO;
+    MWS_LOG(@"close");
     _zoneWindow.hidden = ![MWPrefs sidebarEnabled];
-    _backdrop.hidden = YES;
 
     CGFloat dx = ([self mw_onLeft] ? -1.0 : 1.0) * (MW_PANEL_W + 24.0);
     void (^hide)(void) = ^{
+        self->_backdrop.alpha = 0;
         self->_panel.transform = CGAffineTransformMakeTranslation(dx, 0);
         self->_panel.alpha = 0;
     };
     void (^done)(BOOL) = ^(BOOL finished) {
         if (!self->_opened) {
+            self->_backdrop.hidden = YES;
             self->_panel.hidden = YES;
             self->_panel.transform = CGAffineTransformIdentity;
         }
