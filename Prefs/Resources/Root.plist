@@ -214,12 +214,11 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Window content mode decides how an app follows the window size.
+			<string>The app always renders at full screen resolution and is scaled to the window, so it is never cropped.
 
-Auto: apps that support resizing re-layout, all others are stretched to fill the window.
-Responsive: always re-layout the app (can crop apps that ignore the new size).
-Stretch: scale the whole screen to fill the window. Never cropped, but not pixel-proportional.
-Fit: keep the screen shape, black bars where needed.</string>
+Stretch: fills the whole window.
+Fit: keeps the screen shape, black bars where needed.
+Responsive (experimental): resizes the app itself. Many apps crop in this mode.</string>
 			<key>label</key>
 			<string>Windows</string>
 		</dict>
@@ -235,22 +234,20 @@ Fit: keep the screen shape, black bars where needed.</string>
 			<key>detail</key>
 			<string>PSListItemsController</string>
 			<key>key</key>
-			<string>windowMode</string>
+			<string>contentMode</string>
 			<key>label</key>
 			<string>Window content mode</string>
 			<key>validTitles</key>
 			<array>
-				<string>Auto</string>
-				<string>Responsive</string>
-				<string>Stretch</string>
+				<string>Stretch (recommended)</string>
 				<string>Fit</string>
+				<string>Responsive (experimental)</string>
 			</array>
 			<key>validValues</key>
 			<array>
 				<integer>0</integer>
 				<integer>1</integer>
 				<integer>2</integer>
-				<integer>3</integer>
 			</array>
 		</dict>
 		<dict>
