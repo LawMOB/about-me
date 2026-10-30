@@ -57,7 +57,7 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 #define MW_MIN_WINDOW_H     200.0
 // Smallest size the *app* is ever asked to lay itself out in. Below this the app is
 // scaled down uniformly (not cropped), so buttons/tab bars never get cut off.
-#define MW_MIN_LOGICAL_W    320.0
+#define MW_MIN_LOGICAL_W    375.0
 #define MW_MIN_LOGICAL_H    420.0
 // Window square-ish or wider than tall ("PiP box" shape): the app is laid out like an iPad held in
 // landscape (>= 1024 x 768 pt) and the whole thing is scaled down uniformly, so nothing is cropped.
@@ -133,6 +133,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) CGSize visualSize;        // size the app is laid out at, in screen (window) orientation space
 @property (nonatomic) BOOL sceneResizeFailed;   // scene refused to follow -> this window uses full-screen scaling
 @property (nonatomic) BOOL verifyScheduled;
+@property (nonatomic) BOOL settleScheduled;
 @property (nonatomic) NSInteger verifyFailures;
 @property (nonatomic) BOOL liveResizing;
 @property (nonatomic) BOOL commitScheduled;
@@ -471,6 +472,21 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     return YES;
 }
 
+// After a resize ends: give the app a moment, then rebuild the layer host views once so no stale
+// compositing leftovers (thin ghost lines) stay behind.
+- (void)mw_scheduleSettle {
+    if (self.settleScheduled) return;
+    self.settleScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        MWWindowView *s = weakSelf;
+        if (!s) return;
+        s.settleScheduled = NO;
+        if (s.liveResizing || s.closing || s.isMinimized) return;
+        [s updateLayers];
+    });
+}
+
 // If the scene keeps reporting a different size than we asked for, re-apply; after 3 failures give up
 // on responsive for this window and scale the full-screen scene instead (never cropped, never black).
 - (void)mw_scheduleVerify {
@@ -662,14 +678,18 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             CGFloat minH = self.forcePad ? 768.0 : MW_MIN_LOGICAL_H;
             CGFloat s = MIN(1.0, MIN(area.width / minW, area.height / minH));
             CGSize visual = CGSizeMake(round(area.width / s), round(area.height / s));
-            self.visualSize = visual;       // set first: the FBScene hook reads it
             // The scene frame lives in the app's orientation space
             CGSize logical = portraitLike ? visual : CGSizeMake(visual.height, visual.width);
-            if (fabs(logical.width - self.sceneSize.width) > 0.5 ||
-                fabs(logical.height - self.sceneSize.height) > 0.5) {
+            CGFloat dw = fabs(logical.width - self.sceneSize.width), dh = fabs(logical.height - self.sceneSize.height);
+            // While the finger is down only send real changes (>= 6pt): a flood of tiny layouts leaves
+            // apps with animated sheets/bars (YT Music player) stuck in a half-way state.
+            BOOL tiny = self.liveResizing && self.sceneSize.width > 1 && dw < 6.0 && dh < 6.0;
+            if (!tiny && (dw > 0.5 || dh > 0.5)) {
+                self.visualSize = visual;       // set first: the FBScene hook reads it
                 self.sceneSize = logical;
                 [self updateContentViewFrame:CGRectMake(0, 0, logical.width, logical.height)];
             }
+            if (!self.liveResizing) [self mw_scheduleSettle];
             [self mw_scheduleVerify];
         }
         sceneSize = self.sceneSize;
@@ -839,6 +859,18 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     [self layoutIfNeeded];
 
     [self mw_bringToFront];
+
+    // The app still shows its old (full-screen) layout for a moment after the scene is resized. Keep the
+    // content hidden until it has re-laid out at the window size, then fade it in already filling the window.
+    if (self.responsive) {
+        self.scaleView.alpha = 0;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 380 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            MWWindowView *s = weakSelf;
+            if (!s) return;
+            [UIView animateWithDuration:0.15 animations:^{ s.scaleView.alpha = 1; }];
+        });
+    }
 
     self.alpha = 0;
     self.transform = CGAffineTransformMakeScale(0.94, 0.94);
