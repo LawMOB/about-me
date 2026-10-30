@@ -85,6 +85,12 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
     return (i < 0 || i > 3) ? MWWindowModeAuto : (MWWindowMode)i;
 }
 
++ (NSInteger)contentMode {
+    id v = MWPrefValue(@"contentMode");
+    NSInteger i = v ? [v integerValue] : 0;
+    return (i < 0 || i > 2) ? 0 : i;
+}
+
 + (BOOL)rememberFrames {
     id v = MWPrefValue(@"rememberFrames");
     return v ? [v boolValue] : YES;
