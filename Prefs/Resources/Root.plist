@@ -211,46 +211,6 @@
 			<string>Favorite apps</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>The app always renders at full screen resolution and is scaled to the window, so it is never cropped.
-
-Stretch: fills the whole window.
-Fit: keeps the screen shape, black bars where needed.
-Responsive (experimental): resizes the app itself. Many apps crop in this mode.</string>
-			<key>label</key>
-			<string>Windows</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.ministage/prefschanged</string>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>defaults</key>
-			<string>com.ministage</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>key</key>
-			<string>contentMode</string>
-			<key>label</key>
-			<string>Window content mode</string>
-			<key>validTitles</key>
-			<array>
-				<string>Stretch (recommended)</string>
-				<string>Fit</string>
-				<string>Responsive (experimental)</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>1</integer>
-				<integer>2</integer>
-			</array>
-		</dict>
-		<dict>
 			<key>PostNotification</key>
 			<string>com.ministage/prefschanged</string>
 			<key>cell</key>
@@ -263,6 +223,28 @@ Responsive (experimental): resizes the app itself. Many apps crop in this mode.<
 			<string>rememberFrames</string>
 			<key>label</key>
 			<string>Remember window size &amp; position</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>iPad mode lays the app out like an iPad (regular width) at the shape of the window and scales it uniformly, so nothing is stretched or cropped. Apps that ignore size changes may still look cropped. Applies to windows opened afterwards.</string>
+			<key>label</key>
+			<string>Windows</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.ministage/prefschanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.ministage</string>
+			<key>key</key>
+			<string>padMode</string>
+			<key>label</key>
+			<string>iPad mode (experimental)</string>
 		</dict>
 		<dict>
 			<key>cell</key>
