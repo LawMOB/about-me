@@ -109,6 +109,10 @@ static MWPassthroughWindow *_keyboardWindow = nil;
     return self;
 }
 
+// Same trick PullOver Pro uses: a secure context is routed touches ahead of the foreground app,
+// so swipes on the sidebar line and taps on the backdrop never reach the app underneath.
+- (BOOL)_shouldCreateContextAsSecure { return YES; }
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *view = [super hitTest:point withEvent:event];
     return (view == self) ? nil : view;
