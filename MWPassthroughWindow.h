@@ -18,6 +18,7 @@
 
 + (UIView *)hostView;
 + (MWWindowView *)windowViewForBundleID:(NSString *)bundleID;
++ (MWWindowView *)windowViewForScene:(id)scene;
 + (void)notifyHostBoundsChanged;
 + (NSArray<NSString *> *)minimizedBundleIDs;   // apps whose window is currently minimized
 
