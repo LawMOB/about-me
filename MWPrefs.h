@@ -26,6 +26,7 @@ extern NSString *const MWPrefsDidChangeNotification;
 
 + (MWWindowMode)windowMode;           // legacy, no longer used
 + (NSInteger)contentMode;             // 0 = Stretch (default), 1 = Fit, 2 = Responsive (experimental)
++ (BOOL)padMode;                      // iPad-sized layout that follows the window (default NO)
 + (BOOL)rememberFrames;                // default YES
 + (BOOL)closeKillsApp;                 // quit the app when its window is closed (default YES)
 
