@@ -91,6 +91,11 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
     return (i < 0 || i > 2) ? 0 : i;
 }
 
++ (BOOL)padMode {
+    id v = MWPrefValue(@"padMode");
+    return v ? [v boolValue] : NO;
+}
+
 + (BOOL)rememberFrames {
     id v = MWPrefValue(@"rememberFrames");
     return v ? [v boolValue] : YES;
