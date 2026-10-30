@@ -58,8 +58,8 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
 
 + (NSInteger)sidebarSource {
     id v = MWPrefValue(@"sidebarSource");
-    NSInteger i = v ? [v integerValue] : 0;
-    return (i < 0 || i > 2) ? 0 : i;
+    NSInteger i = v ? [v integerValue] : 2;   // default: Responsive
+    return (i < 0 || i > 2) ? 2 : i;
 }
 
 + (NSInteger)sidebarRecentCount {
