@@ -309,10 +309,7 @@ NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
             for (NSString *name in @[@"recentAppLayouts", @"_recentAppLayouts"]) {
                 SEL sel = NSSelectorFromString(name);
                 if ([switcher respondsToSelector:sel]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                    layouts = [switcher performSelector:sel];
-#pragma clang diagnostic pop
+                    layouts = [switcher valueForKey:name];
                     break;
                 }
             }
