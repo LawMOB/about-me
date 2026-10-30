@@ -158,7 +158,11 @@ static BOOL MWStateGet(NSString *sceneID, CGSize *size, BOOL *windowed) {
 // How long we wait for the app to acknowledge a new scene size before we trust it anyway.
 #define MW_COMMIT_ACK_TIMEOUT   0.5
 // After the ack the app still needs a moment to hand its new frame to the compositor.
-#define MW_COMMIT_SETTLE_DELAY  0.06
+#define MW_COMMIT_SETTLE_DELAY  0.10
+// While dragging: at most one scene resize in flight, and only for changes of at least this many points.
+#define MW_LIVE_MIN_DELTA       6.0
+// Cover shown while a freshly opened app is still sizing itself (never longer than this).
+#define MW_CURTAIN_MAX          3.0
 
 // ---- Resize handles (invisible, touch friendly) ---------------------------------------------
 #define MW_EDGE_OUT         12.0     // grab area outside the window
@@ -226,6 +230,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) NSUInteger commitSeq;     // id of the newest scene-size request
 @property (nonatomic) NSUInteger ackedSeq;      // id of the newest request the app has answered
 @property (nonatomic, strong) NSTimer *reassertTimer;
+@property (nonatomic) BOOL commitInFlight;       // a scene resize has been sent and not yet answered
+@property (nonatomic, strong) UIView *curtain;   // hides the app while it is still sizing itself after opening
+@property (nonatomic) BOOL curtainDropped;
 @property (nonatomic, copy) NSArray<NSValue *> *origInsets;   // device safe-area insets, restored for full screen
 @property (nonatomic) BOOL liveResizing;
 @property (nonatomic) BOOL commitScheduled;
@@ -386,6 +393,30 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     [self mw_resolveMode];
     self.iconView.image = MWIconForBundleID(identifier);
 
+    // Curtain: the very first frames of a freshly opened app are not at the window size yet. Instead of
+    // showing a small / half-sized app for a moment we show the app icon and fade it out once the app has
+    // answered its first resize (or after MW_CURTAIN_MAX at the latest).
+    UIView *curtain = [[UIView alloc] init];
+    curtain.backgroundColor = [UIColor systemBackgroundColor];
+    curtain.userInteractionEnabled = NO;
+    UIImageView *cIcon = [[UIImageView alloc] initWithImage:self.iconView.image];
+    cIcon.tag = 77;
+    cIcon.contentMode = UIViewContentModeScaleAspectFill;
+    cIcon.clipsToBounds = YES;
+    cIcon.layer.cornerRadius = 56 * 0.225;
+    cIcon.frame = CGRectMake(0, 0, 56, 56);
+    [curtain addSubview:cIcon];
+    self.curtain = curtain;
+    __weak typeof(self) weakCurtainSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MW_CURTAIN_MAX * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakCurtainSelf mw_dropCurtain];
+    });
+    if (!self.responsive) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakCurtainSelf mw_dropCurtain];
+        });
+    }
+
     // PullOver-style: the scene container keeps a fixed full-screen frame and is never transformed.
     // A plain wrapper view (top-left anchored) carries bounds + scale, so the container can't react to it.
     CGSize full = [self mw_fullSceneSize];
@@ -397,6 +428,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     contentView.transform = CGAffineTransformIdentity;
     contentView.frame = CGRectMake(0, 0, full.width, full.height);
     [wrapper addSubview:contentView];
+    [self.mainView addSubview:self.curtain];
 
     self.frame = [self mw_initialFrame];
     return self;
@@ -607,6 +639,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     MWStateSet([self.scene identifier], target, windowed);
 
     NSUInteger seq = ++self.commitSeq;
+    self.commitInFlight = YES;
+    NSLog(@"[MiniStage] commit #%lu %@ scene=%@ rendered=%@", (unsigned long)seq, self.bundleIdentifier,
+          NSStringFromCGSize(target), NSStringFromCGSize(self.renderedSize));
     __weak typeof(self) weakSelf = self;
     __block BOOL answered = NO;
     void (^onAnswer)(void) = ^{
@@ -619,7 +654,16 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
                 if (!s || seq < s.ackedSeq) return;
                 s.ackedSeq = seq;
                 s.renderedSize = target;
+                if (seq == s.commitSeq) s.commitInFlight = NO;
                 [s mw_layoutContentCommit:NO];
+                NSLog(@"[MiniStage] answered #%lu %@ -> rendered=%@", (unsigned long)seq, s.bundleIdentifier, NSStringFromCGSize(target));
+                // first answer: the app now has its real size, let the curtain go
+                if (!s.curtainDropped) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{ [weakSelf mw_dropCurtain]; });
+                }
+                // something changed while we were waiting (window dragged on): catch up
+                if (!s.closing) [s mw_layoutContentCommit:YES];
             });
         });
     };
@@ -658,6 +702,11 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     } else {
         self.mainView.frame = CGRectMake(0, titleH, w, MAX(0, h - titleH));
     }
+
+    self.curtain.frame = self.mainView.bounds;
+    UIView *cIcon = [self.curtain viewWithTag:77];
+    cIcon.center = CGPointMake(CGRectGetMidX(self.curtain.bounds), CGRectGetMidY(self.curtain.bounds));
+    cIcon.hidden = MIN(self.curtain.bounds.size.width, self.curtain.bounds.size.height) < 90;
 
     [self mw_layoutTitleBarItems];
     [self mw_layoutHandles];
@@ -776,7 +825,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             self.renderedSize = [self contentViewFrame].size;
             if (self.reassertTimer == nil) {
                 __weak typeof(self) weakSelf = self;
-                self.reassertTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+                self.reassertTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
                     MWWindowView *s = weakSelf;
                     if (!s) { [t invalidate]; return; }
                     [s mw_reassertTick];
@@ -797,8 +846,14 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             CGFloat s = MIN(1.0, MIN(area.width / minW, area.height / minH));
             CGSize visual = CGSizeMake(round(area.width / s), round(area.height / s));
             CGSize logical = portraitLike ? visual : CGSizeMake(visual.height, visual.width);
-            if (fabs(logical.width - self.sceneSize.width) > 0.5 ||
-                fabs(logical.height - self.sceneSize.height) > 0.5) {
+            CGFloat dw = fabs(logical.width - self.sceneSize.width);
+            CGFloat dh = fabs(logical.height - self.sceneSize.height);
+            BOOL first = self.sceneSize.width < 1 || self.sceneSize.height < 1;
+            BOOL changed = dw > 0.5 || dh > 0.5;
+            // While the finger is down: one resize in flight at a time and no tiny steps. The window itself
+            // keeps following the finger every frame (stretch), the app catches up in bigger, clean steps.
+            BOOL allowed = !self.liveResizing || first || (!self.commitInFlight && MAX(dw, dh) >= MW_LIVE_MIN_DELTA);
+            if (changed && allowed) {
                 self.sceneSize = logical;
                 [self mw_commitSceneSize];
             }
@@ -836,11 +891,21 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     if (!CGAffineTransformEqualToTransform(sv.transform, t)) sv.transform = t;
 }
 
+- (void)mw_dropCurtain {
+    if (self.curtainDropped) return;
+    self.curtainDropped = YES;
+    UIView *c = self.curtain;
+    [UIView animateWithDuration:0.22 animations:^{ c.alpha = 0; } completion:^(BOOL f) {
+        [c removeFromSuperview];
+    }];
+    if (self.curtain == c) self.curtain = nil;
+}
+
 - (void)mw_scheduleCommit {
     if (self.commitScheduled) return;
     self.commitScheduled = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         MWWindowView *s = weakSelf;
         if (!s) return;
         s.commitScheduled = NO;
