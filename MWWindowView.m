@@ -579,25 +579,16 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGSize area = self.mainView.bounds.size;
     if (area.width < 1 || area.height < 1) return;
 
-    // Scene info is cached while resizing: reading it goes through NSInvocation and is slow.
+    CGSize fullSize = [self mw_fullSceneSize];
+
     if (commit || !self.sceneInfoValid) {
         self.portraitLike = [self contentViewOrientation] <= 2;
         if (!self.responsive) {
-            CGSize full = [self mw_fullSceneSize];
-            self.legacySceneSize = full;
-            // A scene left small by an old responsive session would show up as "app cut in half":
-            // force it back to the real full-screen size (only when it really differs).
+            self.legacySceneSize = fullSize;
             CGSize cur = [self contentViewFrame].size;
-            if (!self.sceneInfoValid && (fabs(cur.width - full.width) > 1.0 || fabs(cur.height - full.height) > 1.0))
-                [self updateContentViewFrame:CGRectMake(0, 0, full.width, full.height)];
-        }
-        self.sceneInfoValid = YES;
-    }
-    BOOL portraitLike = self.portraitLike;
-    CGSize sceneSize;
-
-    if (self.responsive) {
-        if (commit || self.sceneSize.width < 1 || self.sceneSize.height < 1) {
+            if (!self.sceneInfoValid && (fabs(cur.width - fullSize.width) > 1.0 || fabs(cur.height - fullSize.height) > 1.0))
+                [self updateContentViewFrame:CGRectMake(0, 0, fullSize.width, fullSize.height)];
+        } else {
             // Pick the profile from the window's visible shape (with hysteresis)
             CGFloat aspect = area.width / area.height;
             if (self.forcePad) self.padProfile = YES;
@@ -610,52 +601,76 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             CGFloat s = MIN(1.0, MIN(area.width / minW, area.height / minH));
             CGSize visual = CGSizeMake(round(area.width / s), round(area.height / s));
             // The scene frame lives in the app's orientation space
-            CGSize logical = portraitLike ? visual : CGSizeMake(visual.height, visual.width);
+            CGSize logical = self.portraitLike ? visual : CGSizeMake(visual.height, visual.width);
             if (fabs(logical.width - self.sceneSize.width) > 0.5 ||
                 fabs(logical.height - self.sceneSize.height) > 0.5) {
                 self.sceneSize = logical;
                 [self updateContentViewFrame:CGRectMake(0, 0, logical.width, logical.height)];
             }
         }
-        sceneSize = self.sceneSize;
-    } else {
-        sceneSize = self.legacySceneSize;
+        self.sceneInfoValid = YES;
     }
 
-    // contentView lives in the window's (screen) orientation space
-    CGSize viewSize = portraitLike ? sceneSize : CGSizeMake(sceneSize.height, sceneSize.width);
-    if (viewSize.width < 1 || viewSize.height < 1) return;
-
-    CGFloat sx, sy;
-    CGPoint pos = CGPointZero;
-    if (self.responsive && !self.liveResizing) {
-        // Settled: uniform scale, centered -> never distorted, never cropped (the scene shape matches
-        // the window to within rounding, so there are no visible bars).
-        sx = sy = MIN(area.width / viewSize.width, area.height / viewSize.height);
-        pos = CGPointMake(round((area.width - viewSize.width * sx) / 2.0), round((area.height - viewSize.height * sy) / 2.0));
-    } else if (self.responsive || self.stretchToFill) {
-        // Finger down: stretch the previous frame so the drag stays smooth until the next commit
-        sx = area.width / viewSize.width;
-        sy = area.height / viewSize.height;
-    } else {
-        sx = sy = MIN(area.width / viewSize.width, area.height / viewSize.height);
-        pos = CGPointMake((area.width - viewSize.width * sx) / 2.0, (area.height - viewSize.height * sy) / 2.0);
+    BOOL useNativeResize = NO;
+    if (self.responsive && !self.liveResizing && commit) {
+        CGRect currentSceneFrame = [self contentViewFrame];
+        CGSize sceneReportedSize = currentSceneFrame.size;
+        
+        if (fabs(sceneReportedSize.width - area.width) < 5.0 && 
+            fabs(sceneReportedSize.height - area.height) < 5.0) {
+            useNativeResize = YES;
+        }
     }
 
-    // The wrapper carries the geometry; the scene container itself is only (re)sized when the screen
-    // size / orientation changes.
     UIView *sv = self.scaleView ?: cv;
     if (!CGPointEqualToPoint(sv.layer.anchorPoint, CGPointZero)) sv.layer.anchorPoint = CGPointZero;
-    if (!CGSizeEqualToSize(sv.bounds.size, viewSize) || !CGPointEqualToPoint(sv.bounds.origin, CGPointZero))
-        sv.bounds = CGRectMake(0, 0, viewSize.width, viewSize.height);
-    if (sv != cv && !CGSizeEqualToSize(cv.bounds.size, viewSize)) {
-        cv.transform = CGAffineTransformIdentity;
-        cv.frame = CGRectMake(0, 0, viewSize.width, viewSize.height);
-        for (UIView *hv in cv.subviews) hv.frame = cv.bounds;
+
+    if (useNativeResize) {
+        if (!CGSizeEqualToSize(sv.bounds.size, area)) {
+            sv.bounds = CGRectMake(0, 0, area.width, area.height);
+        }
+        if (!CGPointEqualToPoint(sv.layer.position, CGPointZero)) {
+            sv.layer.position = CGPointZero;
+        }
+        if (!CGAffineTransformEqualToTransform(sv.transform, CGAffineTransformIdentity)) {
+            sv.transform = CGAffineTransformIdentity;
+        }
+        if (sv != cv && !CGSizeEqualToSize(cv.bounds.size, area)) {
+            cv.transform = CGAffineTransformIdentity;
+            cv.frame = CGRectMake(0, 0, area.width, area.height);
+        }
+    } else {
+        CGSize viewSize = self.responsive ? self.sceneSize : fullSize;
+        if (viewSize.width < 1 || viewSize.height < 1) return;
+
+        if (!CGSizeEqualToSize(sv.bounds.size, fullSize)) {
+            sv.bounds = CGRectMake(0, 0, fullSize.width, fullSize.height);
+        }
+        
+        if (sv != cv && !CGSizeEqualToSize(cv.bounds.size, fullSize)) {
+            cv.transform = CGAffineTransformIdentity;
+            cv.frame = CGRectMake(0, 0, fullSize.width, fullSize.height);
+        }
+
+        CGFloat sx, sy;
+        CGPoint pos = CGPointZero;
+
+        if (self.responsive && !self.liveResizing) {
+            sx = sy = MIN(area.width / viewSize.width, area.height / viewSize.height);
+            pos = CGPointMake(round((area.width - viewSize.width * sx) / 2.0), round((area.height - viewSize.height * sy) / 2.0));
+        } else if (self.responsive || self.stretchToFill) {
+            sx = area.width / viewSize.width;
+            sy = area.height / viewSize.height;
+        } else {
+            sx = sy = MIN(area.width / viewSize.width, area.height / viewSize.height);
+            pos = CGPointMake((area.width - viewSize.width * sx) / 2.0, (area.height - viewSize.height * sy) / 2.0);
+        }
+
+        if (!CGPointEqualToPoint(sv.layer.position, pos)) sv.layer.position = pos;
+        
+        CGAffineTransform t = CGAffineTransformMakeScale(sx, sy);
+        if (!CGAffineTransformEqualToTransform(sv.transform, t)) sv.transform = t;
     }
-    if (!CGPointEqualToPoint(sv.layer.position, pos)) sv.layer.position = pos;
-    CGAffineTransform t = CGAffineTransformMakeScale(sx, sy);
-    if (!CGAffineTransformEqualToTransform(sv.transform, t)) sv.transform = t;
 }
 
 - (void)mw_scheduleCommit {
