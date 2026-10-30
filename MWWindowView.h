@@ -22,8 +22,8 @@
 
 - (void)setDisplayTitle:(NSString *)title;
 
-- (BOOL)updateContentViewFrame:(CGRect)frame;
-- (BOOL)mw_enforcedSceneFrameForOrientation:(NSUInteger)orientation frame:(CGRect *)out;
+- (void)updateContentViewFrame:(CGRect)frame;
++ (void)mw_applyStateToSettings:(id)settings forScene:(id)scene;   // used by the FBScene hook (any thread)
 - (void)updateLayers;
 - (NSUInteger)contentViewOrientation;
 - (CGRect)contentViewFrame;
