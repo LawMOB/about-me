@@ -24,7 +24,8 @@ extern NSString *const MWPrefsDidChangeNotification;
 + (NSInteger)sidebarRecentCount;       // default 5
 + (NSArray<NSString *> *)favorites;
 
-+ (MWWindowMode)windowMode;
++ (MWWindowMode)windowMode;           // legacy, no longer used
++ (NSInteger)contentMode;             // 0 = Stretch (default), 1 = Fit, 2 = Responsive (experimental)
 + (BOOL)rememberFrames;                // default YES
 + (BOOL)closeKillsApp;                 // quit the app when its window is closed (default YES)
 
