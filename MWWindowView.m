@@ -310,27 +310,30 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 // Auto = Responsive for multitasking-capable apps (same rule the original tweak used), Stretch otherwise.
 // Settings -> "Window content mode" picks the global mode; the scalemode plist can override one app.
 - (void)mw_resolveMode {
-    MWWindowMode mode = [MWPrefs windowMode];
-    BOOL responsive = NO;
-    // Only the explicit "Stretch" setting distorts; Auto falls back to aspect-fit so apps that cannot
-    // relayout are always shown completely (black bars instead of cropped / squashed content).
-    BOOL stretch = (mode == MWWindowModeStretch);
+    // Same idea as PullOver Pro: the app ALWAYS lays out at the real full-screen size (the scene is never
+    // resized) and the whole thing is scaled to the window. Result: full resolution, free resize, and
+    // nothing can be cropped because the app never sees a smaller scene.
+    //   0 = Stretch (fills the window), 1 = Fit (keeps the screen shape, bars if needed),
+    //   2 = Responsive (experimental: resizes the scene, many apps crop -> off by default)
+    NSInteger cm = [MWPrefs contentMode];
 
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
     id override = self.bundleIdentifier ? prefs[self.bundleIdentifier] : nil;
 
-    if (override) {
-        responsive = [override boolValue];
-    } else if (mode == MWWindowModeResponsive) {
-        responsive = YES;
-    } else if (mode == MWWindowModeAuto) {
-        // Every app follows the window size (like a browser's desktop mode): no side bars, the app
-        // relayouts to the window. Per-app opt-out stays possible with the scalemode plist (false).
-        responsive = YES;
-    }
+    BOOL responsive = override ? [override boolValue] : (cm == 2);
+    BOOL stretch = (cm == 0);
+
     self.responsive = responsive;
     self.stretchToFill = stretch;
     self.mainView.backgroundColor = (responsive || stretch) ? [UIColor systemBackgroundColor] : [UIColor blackColor];
+}
+
+// Full-screen size in the scene's orientation space (what the app is laid out at when we don't touch it)
+- (CGSize)mw_fullSceneSize {
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    CGFloat shortSide = MIN(screen.width, screen.height), longSide = MAX(screen.width, screen.height);
+    BOOL portrait = [self contentViewOrientation] <= 2;
+    return portrait ? CGSizeMake(shortSide, longSide) : CGSizeMake(longSide, shortSide);
 }
 
 - (CGRect)mw_initialFrame {
@@ -565,7 +568,15 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     // Scene info is cached while resizing: reading it goes through NSInvocation and is slow.
     if (commit || !self.sceneInfoValid) {
         self.portraitLike = [self contentViewOrientation] <= 2;
-        if (!self.responsive) self.legacySceneSize = [self contentViewFrame].size;
+        if (!self.responsive) {
+            CGSize full = [self mw_fullSceneSize];
+            self.legacySceneSize = full;
+            // A scene left small by an old responsive session would show up as "app cut in half":
+            // force it back to the real full-screen size (only when it really differs).
+            CGSize cur = [self contentViewFrame].size;
+            if (!self.sceneInfoValid && (fabs(cur.width - full.width) > 1.0 || fabs(cur.height - full.height) > 1.0))
+                [self updateContentViewFrame:CGRectMake(0, 0, full.width, full.height)];
+        }
         self.sceneInfoValid = YES;
     }
     BOOL portraitLike = self.portraitLike;
