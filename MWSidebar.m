@@ -26,6 +26,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 @end
 @implementation MWSidebarZoneWindow
 - (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)_shouldCreateContextAsSecure { return YES; }     // see MWPassthroughWindow
 @end
 
 // Edge zone: swipe inwards to open (no tap). Points are reported in the host's coordinate space,
@@ -187,7 +188,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zoneWindow = scene ? [[MWSidebarZoneWindow alloc] initWithWindowScene:scene]
                         : [[MWSidebarZoneWindow alloc] initWithFrame:CGRectZero];
     _zoneWindow.backgroundColor = [UIColor clearColor];
-    _zoneWindow.windowLevel = UIWindowLevelAlert + 600;      // above the host window (+500)
+    _zoneWindow.windowLevel = UIWindowLevelAlert;            // just above the host window (Alert - 1)
     UIView *content = _zoneWindow;
     if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
         UIViewController *vc = [[UIViewController alloc] init];
