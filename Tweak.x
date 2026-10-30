@@ -13,10 +13,12 @@
 #define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.ministage.scalemode.plist"
 #define MW_LOG(fmt, ...) NSLog(@"[MiniStage] " fmt, ##__VA_ARGS__)
 
+// Static retention for RBSAssertions — prevents ARC from releasing them
 static NSMutableDictionary *_activeAssertions = nil;
 
 static void mw_recordMRU(NSString *bundleID);
 
+// Helper: find appLayout by walking superview chain
 static id mw_findAppLayout(UIView *view) {
     UIView *current = view;
     while (current) {
@@ -29,9 +31,11 @@ static id mw_findAppLayout(UIView *view) {
     return nil;
 }
 
+// Helper: get bundle ID from SBAppLayout
 static NSString *mw_bundleIDFromLayout(id appLayout) {
     if (!appLayout) return nil;
 
+    // Try allItems first (iOS 17+)
     if ([appLayout respondsToSelector:@selector(allItems)]) {
         NSArray *items = [appLayout allItems];
         for (id item in items) {
@@ -42,12 +46,14 @@ static NSString *mw_bundleIDFromLayout(id appLayout) {
         }
     }
 
+    // Try centerItem
     if ([appLayout respondsToSelector:@selector(centerItem)]) {
         id item = [appLayout centerItem];
         if ([item respondsToSelector:@selector(bundleIdentifier)])
             return [item bundleIdentifier];
     }
 
+    // Fallback: rolesToLayoutItemsMap (iOS 13-16)
     id map = nil;
     if ([appLayout respondsToSelector:@selector(rolesToLayoutItemsMap)])
         map = [appLayout rolesToLayoutItemsMap];
@@ -63,6 +69,7 @@ static NSString *mw_bundleIDFromLayout(id appLayout) {
     return nil;
 }
 
+// Helper: get scene ID from SBAppLayout
 static NSString *mw_sceneIDFromLayout(id appLayout) {
     if (!appLayout) return nil;
 
@@ -97,15 +104,18 @@ static NSString *mw_sceneIDFromLayout(id appLayout) {
     return nil;
 }
 
+// Helper: create _UISceneLayerHostContainerView across iOS versions
 static _UISceneLayerHostContainerView *mw_createSceneContainer(FBScene *scene) {
     Class containerClass = NSClassFromString(@"_UISceneLayerHostContainerView");
     if (!containerClass) return nil;
 
     _UISceneLayerHostContainerView *container = nil;
 
+    // iOS 26+: initWithScene:debugDescription:
     if ([containerClass instancesRespondToSelector:@selector(initWithScene:debugDescription:)]) {
         container = [[containerClass alloc] initWithScene:scene debugDescription:@"MiniStage"];
     }
+    // iOS 15-18: initWithScene:
     else if ([containerClass instancesRespondToSelector:@selector(initWithScene:)]) {
         container = [[containerClass alloc] initWithScene:scene];
     }
@@ -113,6 +123,7 @@ static _UISceneLayerHostContainerView *mw_createSceneContainer(FBScene *scene) {
     return container;
 }
 
+// Helper: create a windowed view from a bundle ID
 static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     if (!bundleID) return;
     MW_LOG(@"Creating window for %@ (scene: %@)", bundleID, sceneID);
@@ -140,18 +151,14 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
             return;
         }
 
+        // Wake up scene AGAIN right before creating container
         [MWSceneHelper setSceneForeground:scene foreground:YES];
-
-        CGRect screenBounds = [UIScreen mainScreen].bounds;
 
         UIView *contentView = nil;
         _UISceneLayerHostContainerView *container = mw_createSceneContainer(scene);
         MW_LOG(@"Container created: %@", container);
 
         if (container) {
-            container.frame = screenBounds;
-            container.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-
             id containerScene = [container scene];
             if (containerScene && [containerScene respondsToSelector:@selector(layerManager)]) {
                 id layerManager = [containerScene layerManager];
@@ -161,8 +168,7 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
                     for (id layer in layers) {
                         UIView *hostView = [container _createHostViewForLayer:layer];
                         if (hostView) {
-                            hostView.frame = container.bounds;
-                            hostView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                            hostView.frame = container.frame;
                             [container addSubview:hostView];
                         }
                     }
@@ -179,8 +185,7 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
             return;
         }
 
-        contentView.frame = screenBounds;
-        contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        contentView.frame = [UIScreen mainScreen].bounds;
 
         MWWindowView *windowView = [[MWWindowView alloc] initWithContentView:contentView
                                                                   identifier:bundleID
@@ -195,10 +200,12 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
         [windowView mw_presentAnimated];
         [MWPassthroughWindow addWindowedId:bundleID];
 
+        // Start keep-alive timer
         [MWSceneHelper startKeepAliveForBundleID:bundleID];
 
         MW_LOG(@"Window created successfully for %@", bundleID);
 
+        // Acquire RBSAssertion to prevent kernel-level process suspension
         @try {
             Class sbAppCtrl2 = NSClassFromString(@"SBApplicationController");
             SBApplication *theApp = [[sbAppCtrl2 sharedInstance] applicationWithBundleIdentifier:bundleID];
@@ -243,6 +250,7 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
                         _activeAssertions[bundleID] = assertion;
                         MW_LOG(@"RBSAssertion acquired AND retained for PID %d: %@", pid, assertion);
 
+                        // Resume the process using Mach task_resume
                         mach_port_t task = MACH_PORT_NULL;
                         kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
                         if (kr == KERN_SUCCESS && task != MACH_PORT_NULL) {
@@ -276,6 +284,10 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     });
 }
 
+// ============================================================
+#pragma mark - Open in window + recents
+// ============================================================
+
 static NSMutableArray<NSString *> *_mruBundleIDs = nil;
 
 static void mw_recordMRU(NSString *bundleID) {
@@ -297,10 +309,7 @@ NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
             for (NSString *name in @[@"recentAppLayouts", @"_recentAppLayouts"]) {
                 SEL sel = NSSelectorFromString(name);
                 if ([switcher respondsToSelector:sel]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                    layouts = [switcher performSelector:sel];
-#pragma clang diagnostic pop
+                    layouts = [switcher valueForKey:name];
                     break;
                 }
             }
@@ -375,6 +384,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
     mw_launchAndWindow(bundleID);
 }
 
+// ============================================================
+#pragma mark - SBApplication: Force Medusa capability
+// ============================================================
+
 %hook SBApplication
 - (BOOL)isMedusaCapable {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
@@ -386,6 +399,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
     return %orig;
 }
 %end
+
+// ============================================================
+#pragma mark - SpringBoard: Setup passthrough window on launch
+// ============================================================
 
 %hook SpringBoard
 - (void)applicationDidFinishLaunching:(id)application {
@@ -417,6 +434,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
 }
 %end
 
+// ============================================================
+#pragma mark - SBAppLayout: Add helper accessors
+// ============================================================
+
 %hook SBAppLayout
 %new
 - (NSString *)mw_bundleIdentifier {
@@ -433,6 +454,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
     return MW_GetIvar(self, "_rolesToLayoutItemsMap");
 }
 %end
+
+// ============================================================
+#pragma mark - App Switcher: Long press to window
+// ============================================================
 
 %hook SBFluidSwitcherItemContainer
 - (id)initWithFrame:(CGRect)frame {
@@ -534,14 +559,31 @@ void MWOpenAppInWindow(NSString *bundleID) {
 }
 %end
 
+// ============================================================
+#pragma mark - FBScene: Force foreground
+// ============================================================
+
 %hook FBScene
 - (void)updateSettings:(id)settings withTransitionContext:(id)ctx completion:(id)completion {
     MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
     if ([mgr shouldKeepForeground:self]) {
         @try {
             id mutableSettings = [settings mutableCopy];
-            if (mutableSettings && [mutableSettings respondsToSelector:@selector(setForeground:)]) {
-                [mutableSettings setForeground:YES];
+            if (mutableSettings) {
+                if ([mutableSettings respondsToSelector:@selector(setForeground:)])
+                    [mutableSettings setForeground:YES];
+
+                // Keep the app laid out at the window size: SpringBoard re-sends its own full-screen
+                // frame on many transitions, which would leave the window cropped / with a black strip.
+                MWWindowView *win = [NSThread isMainThread] ? [MWPassthroughWindow windowViewForScene:self] : nil;
+                if (win && [mutableSettings respondsToSelector:@selector(setFrame:)]) {
+                    NSUInteger orient = 1;
+                    if ([mutableSettings respondsToSelector:@selector(interfaceOrientation)])
+                        orient = (NSUInteger)((NSInteger (*)(id, SEL))objc_msgSend)(mutableSettings, @selector(interfaceOrientation));
+                    CGRect f;
+                    if ([win mw_enforcedSceneFrameForOrientation:orient frame:&f])
+                        ((void (*)(id, SEL, CGRect))objc_msgSend)(mutableSettings, @selector(setFrame:), f);
+                }
                 %orig(mutableSettings, ctx, completion);
                 return;
             }
@@ -550,6 +592,11 @@ void MWOpenAppInWindow(NSString *bundleID) {
     %orig;
 }
 %end
+
+
+// ============================================================
+#pragma mark - UIMutableApplicationSceneSettings
+// ============================================================
 
 %hook UIMutableApplicationSceneSettings
 - (void)setDeactivationReasons:(unsigned long long)reasons {
@@ -586,6 +633,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
 }
 %end
 
+// ============================================================
+#pragma mark - SBApplication: Clean up on exit
+// ============================================================
+
 %hook SBApplication
 - (void)_didExitWithContext:(id)ctx {
     MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
@@ -603,6 +654,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
     %orig;
 }
 %end
+
+// ============================================================
+#pragma mark - _UISceneHostingActivationStateHostComponent
+// ============================================================
 
 %hook _UISceneHostingActivationStateHostComponent
 - (void)setForeground:(BOOL)fg {
@@ -645,12 +700,20 @@ void MWOpenAppInWindow(NSString *bundleID) {
 }
 %end
 
+// ============================================================
+#pragma mark - FBSceneLayerManager
+// ============================================================
+
 %hook FBSceneLayerManager
 - (void)_setLayers:(id)layers {
     %orig;
     [MWPassthroughWindow notifyUpdateLayers];
 }
 %end
+
+// ============================================================
+#pragma mark - SBIconView: Context Menu shortcut
+// ============================================================
 
 %hook SBIconView
 - (NSArray *)applicationShortcutItems {
@@ -694,6 +757,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
     MWOpenAppInWindow(bundleID);
 }
 %end
+
+// ============================================================
+#pragma mark - Constructor
+// ============================================================
 
 %ctor {
     @autoreleasepool {
