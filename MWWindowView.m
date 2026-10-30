@@ -127,6 +127,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) BOOL responsive;          // scene follows window size (app relayouts)
 @property (nonatomic) BOOL stretchToFill;       // scaled modes: YES = fill the window, NO = aspect-fit
 @property (nonatomic) CGSize sceneSize;         // last size committed to the scene (app orientation space)
+@property (nonatomic, strong) UIView *scaleView;   // plain wrapper that carries the scale transform (PullOver style)
+@property (nonatomic) BOOL forcePad;           // "iPad mode": always the iPad-sized layout profile
 @property (nonatomic) BOOL padProfile;          // currently using the iPad-landscape layout profile
 @property (nonatomic) BOOL liveResizing;
 @property (nonatomic) BOOL commitScheduled;
@@ -287,10 +289,17 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     [self mw_resolveMode];
     self.iconView.image = MWIconForBundleID(identifier);
 
-    // Top-left anchored so bounds + transform fully describe the content geometry
-    contentView.layer.anchorPoint = CGPointZero;
-    contentView.layer.position = CGPointZero;
-    [self.mainView addSubview:contentView];
+    // PullOver-style: the scene container keeps a fixed full-screen frame and is never transformed.
+    // A plain wrapper view (top-left anchored) carries bounds + scale, so the container can't react to it.
+    CGSize full = [self mw_fullSceneSize];
+    UIView *wrapper = [[UIView alloc] initWithFrame:CGRectMake(0, 0, full.width, full.height)];
+    wrapper.layer.anchorPoint = CGPointZero;
+    wrapper.layer.position = CGPointZero;
+    self.scaleView = wrapper;
+    [self.mainView addSubview:wrapper];
+    contentView.transform = CGAffineTransformIdentity;
+    contentView.frame = CGRectMake(0, 0, full.width, full.height);
+    [wrapper addSubview:contentView];
 
     self.frame = [self mw_initialFrame];
     return self;
@@ -320,8 +329,13 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
     id override = self.bundleIdentifier ? prefs[self.bundleIdentifier] : nil;
 
-    BOOL responsive = override ? [override boolValue] : (cm == 2);
-    BOOL stretch = (cm == 0);
+    (void)cm;
+    BOOL responsive = override ? [override boolValue] : NO;   // default: always full-res + stretch
+    BOOL stretch = YES;
+    // iPad mode (Settings): the app is laid out like on an iPad (regular size classes, >= 768pt) at the
+    // window's own shape, then scaled uniformly -> follows the window, no stretching, no cropping.
+    self.forcePad = [MWPrefs padMode];
+    if (self.forcePad) responsive = YES;
 
     self.responsive = responsive;
     self.stretchToFill = stretch;
@@ -586,12 +600,13 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         if (commit || self.sceneSize.width < 1 || self.sceneSize.height < 1) {
             // Pick the profile from the window's visible shape (with hysteresis)
             CGFloat aspect = area.width / area.height;
-            if (!self.padProfile && aspect >= MW_PAD_ENTER_ASPECT) self.padProfile = YES;
+            if (self.forcePad) self.padProfile = YES;
+            else if (!self.padProfile && aspect >= MW_PAD_ENTER_ASPECT) self.padProfile = YES;
             else if (self.padProfile && aspect <= MW_PAD_EXIT_ASPECT) self.padProfile = NO;
 
             // Visible logical size: window area / s, so the shape always equals the window's shape
-            CGFloat minW = self.padProfile ? MW_PAD_LOGICAL_W : MW_MIN_LOGICAL_W;
-            CGFloat minH = self.padProfile ? MW_PAD_LOGICAL_H : MW_MIN_LOGICAL_H;
+            CGFloat minW = self.forcePad ? 768.0 : (self.padProfile ? MW_PAD_LOGICAL_W : MW_MIN_LOGICAL_W);
+            CGFloat minH = self.forcePad ? 768.0 : (self.padProfile ? MW_PAD_LOGICAL_H : MW_MIN_LOGICAL_H);
             CGFloat s = MIN(1.0, MIN(area.width / minW, area.height / minH));
             CGSize visual = CGSizeMake(round(area.width / s), round(area.height / s));
             // The scene frame lives in the app's orientation space
@@ -627,14 +642,20 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         pos = CGPointMake((area.width - viewSize.width * sx) / 2.0, (area.height - viewSize.height * sy) / 2.0);
     }
 
-    // Only touch the layer when something changed: setting bounds makes the scene container
-    // re-layout its remote host views, which is what makes resizing stutter.
-    if (!CGPointEqualToPoint(cv.layer.anchorPoint, CGPointZero)) cv.layer.anchorPoint = CGPointZero;
-    if (!CGSizeEqualToSize(cv.bounds.size, viewSize) || !CGPointEqualToPoint(cv.bounds.origin, CGPointZero))
-        cv.bounds = CGRectMake(0, 0, viewSize.width, viewSize.height);
-    if (!CGPointEqualToPoint(cv.layer.position, pos)) cv.layer.position = pos;
+    // The wrapper carries the geometry; the scene container itself is only (re)sized when the screen
+    // size / orientation changes.
+    UIView *sv = self.scaleView ?: cv;
+    if (!CGPointEqualToPoint(sv.layer.anchorPoint, CGPointZero)) sv.layer.anchorPoint = CGPointZero;
+    if (!CGSizeEqualToSize(sv.bounds.size, viewSize) || !CGPointEqualToPoint(sv.bounds.origin, CGPointZero))
+        sv.bounds = CGRectMake(0, 0, viewSize.width, viewSize.height);
+    if (sv != cv && !CGSizeEqualToSize(cv.bounds.size, viewSize)) {
+        cv.transform = CGAffineTransformIdentity;
+        cv.frame = CGRectMake(0, 0, viewSize.width, viewSize.height);
+        for (UIView *hv in cv.subviews) hv.frame = cv.bounds;
+    }
+    if (!CGPointEqualToPoint(sv.layer.position, pos)) sv.layer.position = pos;
     CGAffineTransform t = CGAffineTransformMakeScale(sx, sy);
-    if (!CGAffineTransformEqualToTransform(cv.transform, t)) cv.transform = t;
+    if (!CGAffineTransformEqualToTransform(sv.transform, t)) sv.transform = t;
 }
 
 - (void)mw_scheduleCommit {
