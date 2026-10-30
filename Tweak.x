@@ -569,21 +569,10 @@ void MWOpenAppInWindow(NSString *bundleID) {
     if ([mgr shouldKeepForeground:self]) {
         @try {
             id mutableSettings = [settings mutableCopy];
-            if (mutableSettings) {
-                if ([mutableSettings respondsToSelector:@selector(setForeground:)])
-                    [mutableSettings setForeground:YES];
-
-                // Keep the app laid out at the window size: SpringBoard re-sends its own full-screen
-                // frame on many transitions, which would leave the window cropped / with a black strip.
-                MWWindowView *win = [NSThread isMainThread] ? [MWPassthroughWindow windowViewForScene:self] : nil;
-                if (win && [mutableSettings respondsToSelector:@selector(setFrame:)]) {
-                    NSUInteger orient = 1;
-                    if ([mutableSettings respondsToSelector:@selector(interfaceOrientation)])
-                        orient = (NSUInteger)((NSInteger (*)(id, SEL))objc_msgSend)(mutableSettings, @selector(interfaceOrientation));
-                    CGRect f;
-                    if ([win mw_enforcedSceneFrameForOrientation:orient frame:&f])
-                        ((void (*)(id, SEL, CGRect))objc_msgSend)(mutableSettings, @selector(setFrame:), f);
-                }
+            if (mutableSettings && [mutableSettings respondsToSelector:@selector(setForeground:)]) {
+                [mutableSettings setForeground:YES];
+                // Our window decides the scene size: SpringBoard can't push the app back to full screen.
+                [MWWindowView mw_applyStateToSettings:mutableSettings forScene:self];
                 %orig(mutableSettings, ctx, completion);
                 return;
             }
@@ -592,7 +581,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
     %orig;
 }
 %end
-
 
 // ============================================================
 #pragma mark - UIMutableApplicationSceneSettings
