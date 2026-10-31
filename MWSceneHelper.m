@@ -1,5 +1,7 @@
 #import "MWSceneHelper.h"
 #import <signal.h>
+#import <mach/mach.h>
+#import <objc/message.h>
 
 @interface FBSSystemService : NSObject
 + (instancetype)sharedService;
@@ -307,6 +309,74 @@ static NSMutableDictionary *_keepAliveTimers = nil;
         [_keepAliveTimers removeObjectForKey:bundleID];
         NSLog(@"[MiniStage] Keep-alive timer stopped for %@", bundleID);
     }
+}
+
+#pragma mark - Music apps / process assertion
+
+// Music apps (category "Music" in their Info.plist, plus a few well known ones) are not paused when minimized.
++ (BOOL)isMusicApp:(NSString *)bundleID {
+    if (!bundleID.length) return NO;
+    static NSMutableDictionary *cache; static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    @synchronized (cache) {
+        NSNumber *c = cache[bundleID];
+        if (c) return c.boolValue;
+    }
+
+    NSSet *known = [NSSet setWithObjects:@"com.apple.Music", @"com.apple.podcasts", @"com.spotify.client",
+                    @"com.google.ios.youtubemusic", @"com.soundcloud.TouchApp", @"com.apple.Radio", nil];
+    BOOL result = [known containsObject:bundleID];
+    if (!result) {
+        @try {
+            Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+            id proxy = proxyClass ? ((id (*)(id, SEL, id))objc_msgSend)(proxyClass, NSSelectorFromString(@"applicationProxyForIdentifier:"), bundleID) : nil;
+            NSURL *url = proxy ? [proxy valueForKey:@"bundleURL"] : nil;
+            NSDictionary *info = url ? [NSDictionary dictionaryWithContentsOfURL:[url URLByAppendingPathComponent:@"Info.plist"]] : nil;
+            NSString *cat = [info[@"LSApplicationCategoryType"] description];
+            result = [[cat lowercaseString] containsString:@"music"];
+        } @catch (NSException *e) {}
+    }
+    @synchronized (cache) { cache[bundleID] = @(result); }
+    NSLog(@"[MiniStage] %@ is %@music app", bundleID, result ? @"" : @"not a ");
+    return result;
+}
+
++ (id)acquireKeepAliveAssertionForBundleID:(NSString *)bundleID {
+    @try {
+        Class ctrl = NSClassFromString(@"SBApplicationController");
+        id app = ctrl ? [[ctrl sharedInstance] applicationWithBundleIdentifier:bundleID] : nil;
+        int pid = mw_pidForApp(app);
+        if (pid <= 0) return nil;
+
+        Class rbsTargetClass = NSClassFromString(@"RBSTarget");
+        Class rbsLegacyAttrClass = NSClassFromString(@"RBSLegacyAttribute");
+        Class rbsAssertionClass = NSClassFromString(@"RBSAssertion");
+        if (!rbsTargetClass || !rbsLegacyAttrClass || !rbsAssertionClass) return nil;
+
+        id target = ((id (*)(id, SEL, int))objc_msgSend)(rbsTargetClass, @selector(targetWithPid:), pid);
+        NSUInteger flags = BKSProcessAssertionPreventTaskSuspend |
+                           BKSProcessAssertionPreventTaskThrottleDown |
+                           BKSProcessAssertionWantsForegroundResourcePriority |
+                           BKSProcessAssertionPreventThrottleDownUI;
+        id attr = ((id (*)(id, SEL, unsigned int, NSUInteger))objc_msgSend)(rbsLegacyAttrClass, @selector(attributeWithReason:flags:), BKSProcessAssertionReasonBackgroundUI, flags);
+        id assertion = [[rbsAssertionClass alloc] initWithExplanation:@"MiniStage keeping app alive" target:target attributes:@[attr]];
+        NSError *error = nil;
+        if (![assertion acquireWithError:&error]) {
+            NSLog(@"[MiniStage] RBSAssertion FAILED for PID %d: %@", pid, error);
+            return nil;
+        }
+        mach_port_t task = MACH_PORT_NULL;
+        if (task_for_pid(mach_task_self(), pid, &task) == KERN_SUCCESS && task != MACH_PORT_NULL) {
+            task_resume(task);
+            mach_port_deallocate(mach_task_self(), task);
+        } else {
+            kill(pid, SIGCONT);
+        }
+        return assertion;
+    } @catch (NSException *e) {
+        NSLog(@"[MiniStage] acquireKeepAliveAssertion exception: %@", e);
+    }
+    return nil;
 }
 
 @end
