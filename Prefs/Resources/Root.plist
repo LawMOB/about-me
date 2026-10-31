@@ -228,28 +228,6 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>iPad mode lays the app out like an iPad (regular width) at the shape of the window and scales it uniformly, so nothing is stretched or cropped. Apps that ignore size changes may still look cropped. Applies to windows opened afterwards.</string>
-			<key>label</key>
-			<string>Windows</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.ministage/prefschanged</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.ministage</string>
-			<key>key</key>
-			<string>padMode</string>
-			<key>label</key>
-			<string>iPad mode (experimental)</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
 			<string>When on, closing a window with the red button also quits the app, so audio/video (TikTok, Instagram, YouTube...) stops playing.</string>
 			<key>label</key>
 			<string>Closing</string>
