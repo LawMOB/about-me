@@ -58,8 +58,8 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
 
 + (NSInteger)sidebarSource {
     id v = MWPrefValue(@"sidebarSource");
-    NSInteger i = v ? [v integerValue] : 2;   // default: Responsive
-    return (i < 0 || i > 2) ? 2 : i;
+    NSInteger i = v ? [v integerValue] : 0;
+    return (i < 0 || i > 2) ? 0 : i;
 }
 
 + (NSInteger)sidebarRecentCount {
@@ -77,23 +77,6 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
         }
     }
     return out;
-}
-
-+ (MWWindowMode)windowMode {
-    id v = MWPrefValue(@"windowMode");
-    NSInteger i = v ? [v integerValue] : 0;
-    return (i < 0 || i > 3) ? MWWindowModeAuto : (MWWindowMode)i;
-}
-
-+ (NSInteger)contentMode {
-    id v = MWPrefValue(@"contentMode");
-    NSInteger i = v ? [v integerValue] : 0;
-    return (i < 0 || i > 2) ? 0 : i;
-}
-
-+ (BOOL)padMode {
-    id v = MWPrefValue(@"padMode");
-    return v ? [v boolValue] : NO;
 }
 
 + (BOOL)rememberFrames {
