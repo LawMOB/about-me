@@ -10,7 +10,6 @@
 #import "MWSidebar.h"
 #import "MWPrefs.h"
 
-#define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.ministage.scalemode.plist"
 #define MW_LOG(fmt, ...) NSLog(@"[MiniStage] " fmt, ##__VA_ARGS__)
 
 // Static retention for RBSAssertions — prevents ARC from releasing them
@@ -385,22 +384,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
 }
 
 // ============================================================
-#pragma mark - SBApplication: Force Medusa capability
-// ============================================================
-
-%hook SBApplication
-- (BOOL)isMedusaCapable {
-    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
-    if (prefs) {
-        NSString *bid = self.bundleIdentifier;
-        id val = prefs[bid];
-        if (val) return [val boolValue];
-    }
-    return %orig;
-}
-%end
-
-// ============================================================
 #pragma mark - SpringBoard: Setup passthrough window on launch
 // ============================================================
 
@@ -571,8 +554,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
             id mutableSettings = [settings mutableCopy];
             if (mutableSettings && [mutableSettings respondsToSelector:@selector(setForeground:)]) {
                 [mutableSettings setForeground:YES];
-                // Our window decides the scene size: SpringBoard can't push the app back to full screen.
-                [MWWindowView mw_applyStateToSettings:mutableSettings forScene:self];
                 %orig(mutableSettings, ctx, completion);
                 return;
             }
