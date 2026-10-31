@@ -57,8 +57,8 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 // this much taller than wide, instead of the full phone height. Full screen puts the real size back.
 #define MW_WINDOW_ASPECT_H  1.30
 // The app needs a moment to re-layout after a scene size change; until then the old size stays on screen.
-#define MW_SCENE_SWITCH_DELAY 0.40
-#define MW_CURTAIN_MAX        1.6
+#define MW_SCENE_SWITCH_DELAY 0.30
+#define MW_CURTAIN_MAX        2.5
 
 // ---- Resize handles (invisible, touch friendly) ---------------------------------------------
 #define MW_EDGE_OUT         12.0     // grab area outside the window
@@ -428,6 +428,11 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 }
 
 - (void)updateContentViewFrame:(CGRect)frame {
+    [self mw_pushSceneFrame:frame completion:nil];
+}
+
+// Sends a new scene frame to the app. `completion` (main thread) runs when the app has answered the update.
+- (void)mw_pushSceneFrame:(CGRect)frame completion:(void (^)(void))completion {
     if (!self.scene) return;
     @try {
         id mutableSettings = nil;
@@ -444,8 +449,13 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             [inv invoke];
         }
 
-        if ([self.scene respondsToSelector:@selector(updateSettings:withTransitionContext:completion:)])
-            [self.scene updateSettings:mutableSettings withTransitionContext:nil completion:nil];
+        if ([self.scene respondsToSelector:@selector(updateSettings:withTransitionContext:completion:)]) {
+            void (^answered)(void) = completion ? ^{ dispatch_async(dispatch_get_main_queue(), completion); } : nil;
+            [self.scene updateSettings:mutableSettings withTransitionContext:nil completion:answered];
+        } else if ([self.scene respondsToSelector:@selector(updateSettings:withTransitionContext:)]) {
+            [self.scene updateSettings:mutableSettings withTransitionContext:nil];
+            if (completion) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), completion);
+        }
     } @catch (NSException *e) {}
 }
 
@@ -628,13 +638,16 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     if (!CGAffineTransformEqualToTransform(sv.transform, t)) sv.transform = t;
 }
 
-// Sends the scene size to the app and switches the on-screen mapping once the app has had time to re-layout.
+// Sends the scene size to the app. The on-screen mapping only moves to the new size once the app has ANSWERED
+// the update (+ a short settle). Until then the pixels already on screen keep their old size, fitted uniformly:
+// worst case a few side bars, never a cropped or stretched app. (An app that ignores the size change simply
+// stays like that.)
 - (void)mw_applySceneSize:(CGSize)want first:(BOOL)first {
     self.sceneSize = want;
     NSUInteger token = ++self.sceneToken;
     if (first || self.shownSceneSize.width < 1) self.shownSceneSize = [self contentViewFrame].size;   // what the app shows right now
-    [self updateContentViewFrame:CGRectMake(0, 0, want.width, want.height)];
-    NSLog(@"[MiniStage] scene size %@ -> %@ (%@)", NSStringFromCGSize(self.shownSceneSize), NSStringFromCGSize(want), self.bundleIdentifier);
+    NSLog(@"[MiniStage] scene size %@ -> %@ (%@), waiting for the app", NSStringFromCGSize(self.shownSceneSize),
+          NSStringFromCGSize(want), self.bundleIdentifier);
 
     if (!self.reassertTimer) {
         __weak typeof(self) weakSelf = self;
@@ -646,14 +659,18 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     }
 
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MW_SCENE_SWITCH_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [self mw_pushSceneFrame:CGRectMake(0, 0, want.width, want.height) completion:^{
         MWWindowView *w = weakSelf;
         if (!w || token != w.sceneToken || w.closing) return;
-        w.shownSceneSize = want;
-        [w mw_layoutContentCommit:NO];
-        if (!w.curtainDropped)
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf mw_dropCurtain]; });
-    });
+        NSLog(@"[MiniStage] app answered scene size %@ (%@)", NSStringFromCGSize(want), w.bundleIdentifier);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MW_SCENE_SWITCH_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MWWindowView *w2 = weakSelf;
+            if (!w2 || token != w2.sceneToken || w2.closing) return;
+            w2.shownSceneSize = want;
+            [w2 mw_layoutContentCommit:NO];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf mw_dropCurtain]; });
+        });
+    }];
 }
 
 // If SpringBoard (or the app) put the scene back to another size behind our back, ask again.
@@ -662,7 +679,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGSize cur = [self contentViewFrame].size;
     if (fabs(cur.width - self.sceneSize.width) > 1.0 || fabs(cur.height - self.sceneSize.height) > 1.0) {
         NSLog(@"[MiniStage] scene size drifted to %@ (wanted %@), re-applying", NSStringFromCGSize(cur), NSStringFromCGSize(self.sceneSize));
-        [self updateContentViewFrame:CGRectMake(0, 0, self.sceneSize.width, self.sceneSize.height)];
+        self.shownSceneSize = cur;
+        [self mw_applySceneSize:self.sceneSize first:NO];
     }
 }
 
@@ -694,6 +712,15 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.frame = CGRectMake(o.x, o.y, w, h);
     self.center = [self mw_clampedCenter:self.center];
     [self mw_saveFrame];
+}
+
+// FrontBoard returns the layers as an NSOrderedSet on newer iOS (and as an NSArray on older ones).
+static NSArray *MWLayerArray(id collection) {
+    if (!collection) return nil;
+    if ([collection isKindOfClass:[NSArray class]]) return [collection copy];
+    if ([collection respondsToSelector:@selector(array)]) return [[collection array] copy];
+    if ([collection respondsToSelector:@selector(allObjects)]) return [[collection allObjects] copy];
+    return nil;
 }
 
 #pragma mark - Layer Updates
@@ -732,7 +759,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 
     if (![self.scene respondsToSelector:@selector(layerManager)]) return;
     id layerManager = [self.scene layerManager];
-    NSArray *layers = [[layerManager layers] copy];       // snapshot: the manager may mutate while we iterate
+    NSArray *layers = MWLayerArray([layerManager layers]);   // snapshot: the manager may mutate while we iterate
     if (!layers) return;
     if (![self.contentView respondsToSelector:@selector(_createHostViewForLayer:)]) return;
     self.hostedLayers = layers;
@@ -1038,6 +1065,14 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 // Minimized = paused: the app is sent to the background and its process may sleep, like on a real device.
 // Music apps are the exception, they keep playing. (Restoring wakes the app up again.)
 - (void)mw_setAppPaused:(BOOL)paused {
+    @try {
+        [self mw_setAppPausedUnsafe:paused];
+    } @catch (NSException *e) {
+        NSLog(@"[MiniStage] pause/resume failed: %@", e);
+    }
+}
+
+- (void)mw_setAppPausedUnsafe:(BOOL)paused {
     NSString *bid = self.bundleIdentifier;
     if (!bid.length || self.closing || paused == self.appPaused) return;
     if (paused && [MWSceneHelper isMusicApp:bid]) return;
@@ -1099,12 +1134,17 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 // The host views made before minimizing are still good if the app's layers did not change. Rebuilding them
 // anyway leaves the scene container with views it no longer tracks, and touches stop reaching the app.
 - (void)mw_refreshLayersIfNeeded {
-    NSArray *layers = nil;
+    BOOL same = NO;
     @try {
+        NSArray *layers = nil;
         if ([self.scene respondsToSelector:@selector(layerManager)])
-            layers = [[[self.scene layerManager] layers] copy];
-    } @catch (NSException *e) {}
-    BOOL same = layers && self.hostedLayers && [layers isEqualToArray:self.hostedLayers] && self.contentView.subviews.count > 0;
+            layers = MWLayerArray([[self.scene layerManager] layers]);
+        same = layers.count > 0 && self.hostedLayers.count == layers.count &&
+               [layers isEqualToArray:self.hostedLayers] && self.contentView.subviews.count > 0;
+    } @catch (NSException *e) {
+        NSLog(@"[MiniStage] layer compare failed: %@", e);
+        same = NO;
+    }
     NSLog(@"[MiniStage] restore %@: layers %@", self.bundleIdentifier, same ? @"unchanged, kept" : @"changed, rebuilt");
     if (!same) [self updateLayers];
 }
