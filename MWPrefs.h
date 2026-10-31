@@ -1,13 +1,5 @@
 #import "MWHeaders.h"
 
-// How the app inside a window follows the window size
-typedef NS_ENUM(NSInteger, MWWindowMode) {
-    MWWindowModeAuto       = 0,   // responsive for apps that support it, stretch for the rest
-    MWWindowModeResponsive = 1,   // scene is resized to the window (app relayouts)
-    MWWindowModeStretch    = 2,   // whole screen scaled to fill the window (no bars, no cropping)
-    MWWindowModeFit        = 3,   // whole screen scaled uniformly, black bars if the shape differs
-};
-
 extern NSString *const MWPrefsDidChangeNotification;
 
 // Settings live in the "com.ministage" preference domain (edited by the Settings bundle).
@@ -24,9 +16,6 @@ extern NSString *const MWPrefsDidChangeNotification;
 + (NSInteger)sidebarRecentCount;       // default 5
 + (NSArray<NSString *> *)favorites;
 
-+ (MWWindowMode)windowMode;           // legacy, no longer used
-+ (NSInteger)contentMode;             // 0 = Stretch (default), 1 = Fit, 2 = Responsive (experimental)
-+ (BOOL)padMode;                      // iPad-sized layout that follows the window (default NO)
 + (BOOL)rememberFrames;                // default YES
 + (BOOL)closeKillsApp;                 // quit the app when its window is closed (default YES)
 
