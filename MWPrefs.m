@@ -79,6 +79,12 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
     return out;
 }
 
++ (CGFloat)windowCornerRadius {
+    id v = MWPrefValue(@"windowCornerRadius");
+    CGFloat f = v ? [v doubleValue] : 28.0;
+    return MAX(0.0, MIN(50.0, f));
+}
+
 + (BOOL)rememberFrames {
     id v = MWPrefValue(@"rememberFrames");
     return v ? [v boolValue] : YES;
