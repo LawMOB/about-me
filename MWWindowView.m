@@ -878,25 +878,13 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 
     [self mw_bringToFront];
 
-    // Opens out of the sidebar: starts as a tiny window on the app's icon and grows continuously to its place
-    // (position, size and corner radius all move together on one spring). The fade is quick so the window is
-    // visible almost immediately while it is still small.
-    CGPoint from = [[MWSidebar sharedSidebar] iconCenterForBundleID:self.bundleIdentifier];
-    CGFloat finalRadius = MW_CORNER_RADIUS;
+    // Opens out of the middle of the sidebar line (see mw_flyToPlace:). The quick fade hides the very first,
+    // razor-thin frames.
     self.alpha = 0;
-    self.transform = [self mw_genieTransformToward:from];
-    self.chromeView.layer.cornerRadius = MAX(finalRadius, 44.0);
-    [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+    self.transform = CGAffineTransformIdentity;
+    [self mw_flyToPlace:YES completion:^{ [self mw_clearFlyAnimations]; }];
+    [UIView animateWithDuration:0.14 delay:0.02 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
                      animations:^{ self.alpha = 1; } completion:nil];
-    [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.5
-                        options:UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        self.transform = CGAffineTransformIdentity;
-        self.chromeView.layer.cornerRadius = finalRadius;
-    } completion:^(BOOL finished) {
-        self.transform = CGAffineTransformIdentity;
-        self.chromeView.layer.cornerRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
-    }];
 }
 
 - (void)didMoveToSuperview {
@@ -1113,11 +1101,69 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     [self minimizeAnimated:YES];
 }
 
-// Pose of the window when it is "inside" the sidebar icon: tiny, centered on the icon.
-- (CGAffineTransform)mw_genieTransformToward:(CGPoint)target {
-    CGPoint c = self.center;
-    return CGAffineTransformConcat(CGAffineTransformMakeScale(0.08, 0.08),
-                                   CGAffineTransformMakeTranslation(target.x - c.x, target.y - c.y));
+// ---- Window <-> sidebar line ---------------------------------------------------------------------
+// A window opens out of the middle of the sidebar line and minimizes back into it. The window starts as a thin
+// capsule exactly on the line; its top and bottom stretch away from the middle first (height), then it widens
+// (width) while the centre travels to its place - each on its own spring / timing, which is what makes it look
+// like the line unfolds into the window. Done with layer animations so width and height can move separately.
+
+static CASpringAnimation *MWSpringAnim(NSString *keyPath, id from, id to, CGFloat stiffness, CGFloat damping, CFTimeInterval delay) {
+    CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:keyPath];
+    a.fromValue = from;
+    a.toValue = to;
+    a.mass = 1.0;
+    a.stiffness = stiffness;
+    a.damping = damping;
+    a.initialVelocity = 0;
+    a.duration = a.settlingDuration;
+    a.beginTime = CACurrentMediaTime() + delay;
+    a.fillMode = kCAFillModeBoth;
+    return a;
+}
+
+static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInterval duration, CFTimeInterval delay) {
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:keyPath];
+    a.fromValue = from;
+    a.toValue = to;
+    a.duration = duration;
+    a.beginTime = CACurrentMediaTime() + delay;
+    a.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.45 :0.0 :0.2 :1.0];
+    a.fillMode = kCAFillModeBoth;
+    a.removedOnCompletion = NO;
+    return a;
+}
+
+// toPlace == YES: line -> window (open / restore).  NO: window -> line (minimize).
+- (void)mw_flyToPlace:(BOOL)toPlace completion:(void (^)(void))completion {
+    MWSidebar *sb = [MWSidebar sharedSidebar];
+    CGPoint line = [sb handleCenter];
+    CGSize ls = [sb handleSize];
+    CGPoint place = self.center;
+    CGSize ws = self.bounds.size;
+    CGFloat sx0 = MAX(0.004, ls.width / MAX(ws.width, 1.0));
+    CGFloat sy0 = MAX(0.02, ls.height / MAX(ws.height, 1.0));
+
+    CALayer *L = self.layer;
+    [L removeAllAnimations];
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{ if (completion) completion(); }];
+    if (toPlace) {
+        [L addAnimation:MWSpringAnim(@"transform.scale.y", @(sy0), @1.0, 200, 24, 0.0) forKey:@"mw.sy"];
+        [L addAnimation:MWSpringAnim(@"transform.scale.x", @(sx0), @1.0, 150, 21, 0.07) forKey:@"mw.sx"];
+        [L addAnimation:MWSpringAnim(@"position", [NSValue valueWithCGPoint:line], [NSValue valueWithCGPoint:place], 170, 22, 0.0) forKey:@"mw.pos"];
+    } else {
+        // width collapses first, then the top and bottom curl back into the line
+        [L addAnimation:MWEaseAnim(@"transform.scale.x", @1.0, @(sx0), 0.30, 0.0) forKey:@"mw.sx"];
+        [L addAnimation:MWEaseAnim(@"transform.scale.y", @1.0, @(sy0), 0.36, 0.10) forKey:@"mw.sy"];
+        [L addAnimation:MWEaseAnim(@"position", [NSValue valueWithCGPoint:place], [NSValue valueWithCGPoint:line], 0.46, 0.0) forKey:@"mw.pos"];
+    }
+    [CATransaction commit];
+}
+
+- (void)mw_clearFlyAnimations {
+    [self.layer removeAnimationForKey:@"mw.sx"];
+    [self.layer removeAnimationForKey:@"mw.sy"];
+    [self.layer removeAnimationForKey:@"mw.pos"];
 }
 
 // Minimized = paused: the app is sent to the background and its process may sleep, like on a real device.
@@ -1166,33 +1212,21 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     self.isOpen = NO;
     [self mw_setAppPaused:YES];
 
-    // Shrinks into the app's sidebar icon (like a genie into the Dock): size, position and corner radius move
-    // together on a smooth, critically damped spring; it fades out only near the end.
-    CGPoint target = [[MWSidebar sharedSidebar] iconCenterForBundleID:self.bundleIdentifier];
-    CGAffineTransform t = [self mw_genieTransformToward:target];
-
-    void (^finish)(BOOL) = ^(BOOL finished) {
+    // Folds back into the middle of the sidebar line (see mw_flyToPlace:), fading out only at the very end.
+    void (^finish)(void) = ^{
         if (!self.isMinimized) return;           // restored while animating
+        [self mw_clearFlyAnimations];
         self.hidden = YES;
         self.transform = CGAffineTransformIdentity;
         self.alpha = 1;
-        self.chromeView.layer.cornerRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
-        [[MWSidebar sharedSidebar] pulseHandle];
     };
 
     if (animated) {
-        CGFloat endRadius = MAX(MW_CORNER_RADIUS, 44.0);
-        [UIView animateWithDuration:0.22 delay:0.26 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{ self.alpha = 0; } completion:nil];
-        [UIView animateWithDuration:0.52 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
-                            options:UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            self.transform = t;
-            self.chromeView.layer.cornerRadius = endRadius;
-        } completion:finish];
+        [self mw_flyToPlace:NO completion:finish];
+        [UIView animateWithDuration:0.12 delay:0.34 options:UIViewAnimationOptionCurveEaseIn animations:^{ self.alpha = 0; } completion:nil];
     } else {
         self.alpha = 0;
-        finish(YES);
+        finish();
     }
 }
 
@@ -1217,8 +1251,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 - (void)restoreAnimated:(BOOL)animated {
     if (!self.isMinimized || self.closing) return;
 
-    CGPoint from = [[MWSidebar sharedSidebar] iconCenterForBundleID:self.bundleIdentifier];
-
+    [self mw_clearFlyAnimations];
     self.isMinimized = NO;
     self.isOpen = YES;
     [self mw_setAppPaused:NO];
@@ -1237,21 +1270,11 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     };
 
     if (animated) {
-        CGFloat finalRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
         self.alpha = 0;
-        self.transform = [self mw_genieTransformToward:from];
-        self.chromeView.layer.cornerRadius = MAX(finalRadius, 44.0);
-        [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+        self.transform = CGAffineTransformIdentity;
+        [self mw_flyToPlace:YES completion:^{ [self mw_clearFlyAnimations]; settle(YES); }];
+        [UIView animateWithDuration:0.14 delay:0.02 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
                          animations:^{ self.alpha = 1; } completion:nil];
-        [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.5
-                            options:UIViewAnimationOptionAllowUserInteraction
-                         animations:^{
-            self.transform = CGAffineTransformIdentity;
-            self.chromeView.layer.cornerRadius = finalRadius;
-        } completion:^(BOOL finished) {
-            self.chromeView.layer.cornerRadius = finalRadius;
-            settle(finished);
-        }];
     } else {
         settle(YES);
     }
