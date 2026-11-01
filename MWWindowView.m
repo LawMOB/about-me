@@ -878,14 +878,16 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 
     [self mw_bringToFront];
 
+    // Opens like a card popping up: grows from a smaller, slightly lower size with a soft spring while it
+    // fades in quickly (fade and spring run on separate curves, which is what makes it feel fluid).
     self.alpha = 0;
-    self.transform = CGAffineTransformMakeScale(0.94, 0.94);
-    [UIView animateWithDuration:0.38 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0
+    self.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.80, 0.80), CGAffineTransformMakeTranslation(0, 28));
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{ self.alpha = 1; } completion:nil];
+    [UIView animateWithDuration:0.6 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.9
                         options:UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        self.alpha = 1;
-        self.transform = CGAffineTransformIdentity;
-    } completion:nil];
+                     animations:^{ self.transform = CGAffineTransformIdentity; }
+                     completion:^(BOOL finished) { self.transform = CGAffineTransformIdentity; }];
 }
 
 - (void)didMoveToSuperview {
@@ -1239,9 +1241,10 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     self.closing = YES;
     self.userInteractionEnabled = NO;
 
-    [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+    // Closes by shrinking and sinking a little while fading out (ease in-out so it neither jerks nor lingers).
+    [UIView animateWithDuration:0.30 delay:0 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.alpha = 0;
-        self.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        self.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.82, 0.82), CGAffineTransformMakeTranslation(0, 20));
     } completion:^(BOOL finished) {
         [self mw_teardown];
     }];
