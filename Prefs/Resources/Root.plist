@@ -211,6 +211,40 @@
 			<string>Favorite apps</string>
 		</dict>
 		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>How round the window corners are. 0 is square, the default is 28.</string>
+			<key>label</key>
+			<string>Window corners</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.ministage/prefschanged</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>28.0</real>
+			<key>defaults</key>
+			<string>com.ministage</string>
+			<key>isContinuous</key>
+			<true/>
+			<key>key</key>
+			<string>windowCornerRadius</string>
+			<key>max</key>
+			<real>50.0</real>
+			<key>min</key>
+			<real>0.0</real>
+			<key>showValue</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Windows</string>
+		</dict>
+		<dict>
 			<key>PostNotification</key>
 			<string>com.ministage/prefschanged</string>
 			<key>cell</key>
