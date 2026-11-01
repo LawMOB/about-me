@@ -16,6 +16,7 @@ extern NSString *const MWPrefsDidChangeNotification;
 + (NSInteger)sidebarRecentCount;       // default 5
 + (NSArray<NSString *> *)favorites;
 
++ (CGFloat)windowCornerRadius;         // window corner radius 0...50 (default 28)
 + (BOOL)rememberFrames;                // default YES
 + (BOOL)closeKillsApp;                 // quit the app when its window is closed (default YES)
 
