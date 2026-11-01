@@ -4,6 +4,11 @@
 #import "MWPassthroughWindow.h"
 #import <QuartzCore/QuartzCore.h>
 
+// Alpha of the invisible touch areas (edge zone + backdrop). Fully transparent pixels are not routed to us while
+// an app is in front, so they need a non-zero alpha; this is below 1/255, i.e. nothing is drawn on screen.
+// If the edge swipe ever stops working, raise it (0.01 is the next thing to try).
+#define MW_TOUCH_ALPHA 0.004
+
 #define MWS_LOG(fmt, ...) NSLog(@"[MiniStage][Sidebar] " fmt, ##__VA_ARGS__)
 
 // Touch area on the screen edge (bigger than the visible line so it is easy to grab; not scaled)
@@ -126,10 +131,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
     _backdrop = [[MWSidebarBackdrop alloc] init];
     // Same reason as the zone: a clear backdrop does not catch taps over a foreground app.
-    // A light dim doubles as the "tap anywhere to close" cue.
-    _backdrop.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-        return [UIColor colorWithWhite:0 alpha:tc.userInterfaceStyle == UIUserInterfaceStyleDark ? 0.12 : 0.04];
-    }];
+    _backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:MW_TOUCH_ALPHA];   // no dim: only enough alpha to catch touches
     _backdrop.hidden = YES;
     _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _backdrop.onTouch = ^{ [weakSelf closeAnimated:YES]; };
@@ -138,7 +140,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zone = [[MWSidebarZone alloc] init];
     // Fully transparent pixels are not routed to us while an app is in front (touches fall through to
     // the app). A near-invisible fill makes the whole zone a real touch target.
-    _zone.backgroundColor = [UIColor colorWithWhite:0 alpha:0.02];
+    _zone.backgroundColor = [UIColor colorWithWhite:0 alpha:MW_TOUCH_ALPHA];
     _zone.onSwipe = ^{ [weakSelf openAnimated:YES]; };
     _zone.hostPoint = ^CGPoint(UITouch *t) { return [weakSelf mw_hostPointForTouch:t]; };
     _zone.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
