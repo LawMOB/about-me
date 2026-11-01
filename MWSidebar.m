@@ -445,20 +445,41 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     [self setNeedsLayout];
     [self layoutIfNeeded];
 
+    // The panel slides in from the edge while growing from a smaller size; the app icons then pop in one after
+    // another. Spring animations (with a little velocity) make it feel alive instead of mechanical.
     CGFloat dx = ([self mw_onLeft] ? -1.0 : 1.0) * (MW_PANEL_W + 24.0);
-    _panel.transform = CGAffineTransformMakeTranslation(dx, 0);
+    _panel.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.88, 0.88), CGAffineTransformMakeTranslation(dx * 0.9, 0));
     _panel.alpha = 0;
+
+    NSMutableArray<UIView *> *items = [NSMutableArray array];
+    for (UIView *v in _scroll.subviews) {
+        if ([v isKindOfClass:[MWSidebarButton class]]) {
+            v.alpha = 0;
+            v.transform = CGAffineTransformMakeScale(0.5, 0.5);
+            [items addObject:v];
+        }
+    }
 
     void (^show)(void) = ^{
         self->_backdrop.alpha = 1;
         self->_panel.transform = CGAffineTransformIdentity;
-        self->_panel.alpha = 1;
     };
     if (animated) {
-        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0
+        [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{ self->_panel.alpha = 1; } completion:nil];
+        [UIView animateWithDuration:0.6 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.9
                             options:UIViewAnimationOptionAllowUserInteraction animations:show completion:nil];
+        [items enumerateObjectsUsingBlock:^(UIView *v, NSUInteger i, BOOL *stop) {
+            [UIView animateWithDuration:0.5 delay:0.07 + 0.035 * MIN(i, 10) usingSpringWithDamping:0.7 initialSpringVelocity:0.8
+                                options:UIViewAnimationOptionAllowUserInteraction animations:^{
+                v.alpha = 1;
+                v.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }];
     } else {
         show();
+        _panel.alpha = 1;
+        for (UIView *v in items) { v.alpha = 1; v.transform = CGAffineTransformIdentity; }
     }
 }
 
@@ -471,7 +492,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     CGFloat dx = ([self mw_onLeft] ? -1.0 : 1.0) * (MW_PANEL_W + 24.0);
     void (^hide)(void) = ^{
         self->_backdrop.alpha = 0;
-        self->_panel.transform = CGAffineTransformMakeTranslation(dx, 0);
+        self->_panel.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.9, 0.9), CGAffineTransformMakeTranslation(dx * 0.9, 0));
         self->_panel.alpha = 0;
     };
     void (^done)(BOOL) = ^(BOOL finished) {
@@ -482,7 +503,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
         }
     };
     if (animated) {
-        [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+        [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
                          animations:hide completion:done];
     } else {
         hide();
