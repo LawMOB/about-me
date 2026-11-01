@@ -127,7 +127,9 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _backdrop = [[MWSidebarBackdrop alloc] init];
     // Same reason as the zone: a clear backdrop does not catch taps over a foreground app.
     // A light dim doubles as the "tap anywhere to close" cue.
-    _backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.12];
+    _backdrop.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return [UIColor colorWithWhite:0 alpha:tc.userInterfaceStyle == UIUserInterfaceStyleDark ? 0.12 : 0.04];
+    }];
     _backdrop.hidden = YES;
     _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _backdrop.onTouch = ^{ [weakSelf closeAnimated:YES]; };
@@ -150,17 +152,24 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _handle.userInteractionEnabled = NO;
     _handle.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.6];
     _handle.layer.shadowColor = [UIColor blackColor].CGColor;
-    _handle.layer.shadowOpacity = 0.35;
+    _handle.layer.shadowOpacity = 0.15;
     _handle.layer.shadowRadius = 2;
     _handle.layer.shadowOffset = CGSizeZero;
     [_zone addSubview:_handle];
 
-    _panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+    // A plain, theme-aware fill instead of a blur: the blur has nothing to sample over a hosted app and
+    // showed up as a black rectangle in light mode (and flashed dark while fading).
+    _panel = [[UIVisualEffectView alloc] initWithEffect:nil];
+    _panel.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithRed:0.17 green:0.17 blue:0.18 alpha:0.96]
+            : [UIColor colorWithRed:0.97 green:0.97 blue:0.98 alpha:0.96];
+    }];
     _panel.clipsToBounds = YES;
     _panel.layer.cornerRadius = 24;   // re-scaled in layoutSubviews
     _panel.layer.cornerCurve = kCACornerCurveContinuous;
     _panel.layer.borderWidth = 0.5;
-    _panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    _panel.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.25].CGColor;
     _panel.hidden = YES;
     [self addSubview:_panel];
 
