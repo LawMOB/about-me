@@ -878,16 +878,25 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 
     [self mw_bringToFront];
 
-    // Opens like a card popping up: grows from a smaller, slightly lower size with a soft spring while it
-    // fades in quickly (fade and spring run on separate curves, which is what makes it feel fluid).
+    // Opens out of the sidebar: starts as a tiny window on the app's icon and grows continuously to its place
+    // (position, size and corner radius all move together on one spring). The fade is quick so the window is
+    // visible almost immediately while it is still small.
+    CGPoint from = [[MWSidebar sharedSidebar] iconCenterForBundleID:self.bundleIdentifier];
+    CGFloat finalRadius = MW_CORNER_RADIUS;
     self.alpha = 0;
-    self.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.80, 0.80), CGAffineTransformMakeTranslation(0, 28));
-    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+    self.transform = [self mw_genieTransformToward:from];
+    self.chromeView.layer.cornerRadius = MAX(finalRadius, 44.0);
+    [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
                      animations:^{ self.alpha = 1; } completion:nil];
-    [UIView animateWithDuration:0.6 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.9
+    [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.5
                         options:UIViewAnimationOptionAllowUserInteraction
-                     animations:^{ self.transform = CGAffineTransformIdentity; }
-                     completion:^(BOOL finished) { self.transform = CGAffineTransformIdentity; }];
+                     animations:^{
+        self.transform = CGAffineTransformIdentity;
+        self.chromeView.layer.cornerRadius = finalRadius;
+    } completion:^(BOOL finished) {
+        self.transform = CGAffineTransformIdentity;
+        self.chromeView.layer.cornerRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
+    }];
 }
 
 - (void)didMoveToSuperview {
@@ -1104,9 +1113,10 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     [self minimizeAnimated:YES];
 }
 
-- (CGAffineTransform)mw_dockTransformToward:(CGPoint)target {
+// Pose of the window when it is "inside" the sidebar icon: tiny, centered on the icon.
+- (CGAffineTransform)mw_genieTransformToward:(CGPoint)target {
     CGPoint c = self.center;
-    return CGAffineTransformConcat(CGAffineTransformMakeScale(0.25, 0.25),
+    return CGAffineTransformConcat(CGAffineTransformMakeScale(0.08, 0.08),
                                    CGAffineTransformMakeTranslation(target.x - c.x, target.y - c.y));
 }
 
@@ -1156,22 +1166,29 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     self.isOpen = NO;
     [self mw_setAppPaused:YES];
 
-    CGPoint target = [[MWSidebar sharedSidebar] minimizeAnchor];   // no dock icon any more
-    CGAffineTransform t = [self mw_dockTransformToward:target];
+    // Shrinks into the app's sidebar icon (like a genie into the Dock): size, position and corner radius move
+    // together on a smooth, critically damped spring; it fades out only near the end.
+    CGPoint target = [[MWSidebar sharedSidebar] iconCenterForBundleID:self.bundleIdentifier];
+    CGAffineTransform t = [self mw_genieTransformToward:target];
 
     void (^finish)(BOOL) = ^(BOOL finished) {
         if (!self.isMinimized) return;           // restored while animating
         self.hidden = YES;
         self.transform = CGAffineTransformIdentity;
         self.alpha = 1;
+        self.chromeView.layer.cornerRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
+        [[MWSidebar sharedSidebar] pulseHandle];
     };
 
     if (animated) {
-        [UIView animateWithDuration:0.35 delay:0
-                            options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+        CGFloat endRadius = MAX(MW_CORNER_RADIUS, 44.0);
+        [UIView animateWithDuration:0.22 delay:0.26 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{ self.alpha = 0; } completion:nil];
+        [UIView animateWithDuration:0.52 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            self.alpha = 0;
             self.transform = t;
+            self.chromeView.layer.cornerRadius = endRadius;
         } completion:finish];
     } else {
         self.alpha = 0;
@@ -1200,7 +1217,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 - (void)restoreAnimated:(BOOL)animated {
     if (!self.isMinimized || self.closing) return;
 
-    CGPoint from = [[MWSidebar sharedSidebar] minimizeAnchor];
+    CGPoint from = [[MWSidebar sharedSidebar] iconCenterForBundleID:self.bundleIdentifier];
 
     self.isMinimized = NO;
     self.isOpen = YES;
@@ -1220,14 +1237,21 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     };
 
     if (animated) {
+        CGFloat finalRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
         self.alpha = 0;
-        self.transform = [self mw_dockTransformToward:from];
-        [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0
+        self.transform = [self mw_genieTransformToward:from];
+        self.chromeView.layer.cornerRadius = MAX(finalRadius, 44.0);
+        [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{ self.alpha = 1; } completion:nil];
+        [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.5
                             options:UIViewAnimationOptionAllowUserInteraction
                          animations:^{
-            self.alpha = 1;
             self.transform = CGAffineTransformIdentity;
-        } completion:settle];
+            self.chromeView.layer.cornerRadius = finalRadius;
+        } completion:^(BOOL finished) {
+            self.chromeView.layer.cornerRadius = finalRadius;
+            settle(finished);
+        }];
     } else {
         settle(YES);
     }
