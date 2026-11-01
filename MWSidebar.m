@@ -4,10 +4,26 @@
 #import "MWPassthroughWindow.h"
 #import <QuartzCore/QuartzCore.h>
 
-// Alpha of the invisible touch areas (edge zone + backdrop). Fully transparent pixels are not routed to us while
-// an app is in front, so they need a non-zero alpha; this is below 1/255, i.e. nothing is drawn on screen.
-// If the edge swipe ever stops working, raise it (0.01 is the next thing to try).
+// Invisible touch areas (edge zone + backdrop). A fully transparent view is not routed to us while an app is in
+// front, so it has to count as "opaque" for hit testing without drawing anything:
+//  1. preferred: CALayer's hitTestsAsOpaque flag, the view stays 100 % clear (alpha 0);
+//  2. fallback (flag missing on this iOS): an alpha of MW_TOUCH_ALPHA, below 1/255 so nothing is drawn.
+// Set MW_HIT_TEST_OPAQUE to 0 to always use the fallback (if the edge swipe stops working with the flag).
+#define MW_HIT_TEST_OPAQUE 1
 #define MW_TOUCH_ALPHA 0.004
+
+static void MWMakeTouchable(UIView *v) {
+    v.backgroundColor = [UIColor clearColor];
+#if MW_HIT_TEST_OPAQUE
+    if ([v.layer respondsToSelector:NSSelectorFromString(@"setHitTestsAsOpaque:")]) {
+        @try {
+            [v.layer setValue:@YES forKey:@"hitTestsAsOpaque"];
+            return;
+        } @catch (NSException *e) {}
+    }
+#endif
+    v.backgroundColor = [UIColor colorWithWhite:0 alpha:MW_TOUCH_ALPHA];
+}
 
 #define MWS_LOG(fmt, ...) NSLog(@"[MiniStage][Sidebar] " fmt, ##__VA_ARGS__)
 
@@ -131,7 +147,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
     _backdrop = [[MWSidebarBackdrop alloc] init];
     // Same reason as the zone: a clear backdrop does not catch taps over a foreground app.
-    _backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:MW_TOUCH_ALPHA];   // no dim: only enough alpha to catch touches
+    MWMakeTouchable(_backdrop);   // no dim, nothing drawn
     _backdrop.hidden = YES;
     _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _backdrop.onTouch = ^{ [weakSelf closeAnimated:YES]; };
@@ -140,7 +156,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zone = [[MWSidebarZone alloc] init];
     // Fully transparent pixels are not routed to us while an app is in front (touches fall through to
     // the app). A near-invisible fill makes the whole zone a real touch target.
-    _zone.backgroundColor = [UIColor colorWithWhite:0 alpha:MW_TOUCH_ALPHA];
+    MWMakeTouchable(_zone);
     _zone.onSwipe = ^{ [weakSelf openAnimated:YES]; };
     _zone.hostPoint = ^CGPoint(UITouch *t) { return [weakSelf mw_hostPointForTouch:t]; };
     _zone.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
