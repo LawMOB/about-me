@@ -53,9 +53,10 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 // Smallest window (chrome included); the title bar degrades gracefully when it gets narrow.
 #define MW_MIN_WINDOW_W     120.0
 #define MW_MIN_WINDOW_H     160.0
-// Windowed shape (like a floating window on HyperOS / MIUI): the app is laid out at the screen width and only
-// this much taller than wide, instead of the full phone height. Full screen puts the real size back.
-#define MW_WINDOW_ASPECT_H  1.30
+// PullOver Pro sizing: the app always runs at the real screen size and the whole screen is shown scaled down
+// by (screen width - MW_WINDOW_SIDE_MARGIN) / screen width. The app is never resized, so nothing is cropped
+// and nothing is stretched.
+#define MW_WINDOW_SIDE_MARGIN 50.0
 // The app needs a moment to re-layout after a scene size change; until then the old size stays on screen.
 #define MW_SCENE_SWITCH_DELAY 0.30
 #define MW_CURTAIN_MAX        3.5
@@ -334,12 +335,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     return portrait ? CGSizeMake(shortSide, longSide) : CGSizeMake(longSide, shortSide);
 }
 
-// Scene size (frame space) while the app is in a normal window: screen width, only MW_WINDOW_ASPECT_H as tall.
+// The app keeps the real screen size in a window as well (PullOver Pro style, see MW_WINDOW_SIDE_MARGIN).
 - (CGSize)mw_windowedSceneSize {
-    CGSize full = [self mw_fullSceneSize];
-    if (full.width <= full.height)
-        return CGSizeMake(full.width, MIN(full.height, round(full.width * MW_WINDOW_ASPECT_H)));
-    return CGSizeMake(MIN(full.width, round(full.height * MW_WINDOW_ASPECT_H)), full.height);
+    return [self mw_fullSceneSize];
 }
 
 - (CGSize)mw_desiredSceneSize {
@@ -360,7 +358,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGFloat bw = portraitLike ? full.width : full.height;
     if (bw < 1) bw = 390;
     CGFloat A = [self mw_windowedAspect];
-    if (A < 0.1) A = 1.0 / MW_WINDOW_ASPECT_H;
+    if (A < 0.1) A = 0.5;
 
     // Re-opening an app: restore the size (and position) it had last time
     CGRect saved;
@@ -374,11 +372,12 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     }
 
     BOOL pad = [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad;
-    CGFloat w = round(bw * (pad ? 0.6 : 0.8));
+    // PullOver Pro: screen width minus a margin (iPad: 60 % of the screen)
+    CGFloat w = pad ? round(bw * 0.6) : MAX(MW_MIN_WINDOW_W, bw - MW_WINDOW_SIDE_MARGIN);
     CGFloat h = MW_TITLEBAR_H + round(w / A);
 
     CGSize screen = [UIScreen mainScreen].bounds.size;
-    CGFloat maxH = MAX(screen.width, screen.height) - 140.0;
+    CGFloat maxH = MAX(screen.width, screen.height) - 60.0;
     if (maxH > 0 && h > maxH) {
         CGFloat f = maxH / h;
         w = round(w * f);
@@ -583,7 +582,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 // Fits the hosted app into mainView: the whole scene is scaled uniformly and centered. The window has the
 // scene's shape, so there are no bars and nothing is cropped.
-//  windowed:    scene = screen width x (width * MW_WINDOW_ASPECT_H)   (squarer, like a floating window)
+//  windowed:    scene = real screen size as well (PullOver Pro style: the window only scales it)
 //  full screen: scene = real screen size
 // The scene size is sent to the app once per change; until the app has re-laid out (MW_SCENE_SWITCH_DELAY)
 // the pixels already on screen keep their old size mapping, so there is no cropped / half-filled frame.
@@ -649,6 +648,19 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.sceneSize = want;
     NSUInteger token = ++self.sceneToken;
     if (first || self.shownSceneSize.width < 1) self.shownSceneSize = [self contentViewFrame].size;   // what the app shows right now
+    if (fabs(self.shownSceneSize.width - want.width) < 1.0 && fabs(self.shownSceneSize.height - want.height) < 1.0) {
+        // the app already has the real screen size (the normal case): nothing to wait for
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self mw_dropCurtain]; });
+        if (!self.reassertTimer) {
+            __weak typeof(self) weakSelf0 = self;
+            self.reassertTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+                MWWindowView *w = weakSelf0;
+                if (!w) { [t invalidate]; return; }
+                [w mw_reassertSceneSize];
+            }];
+        }
+        return;
+    }
     NSLog(@"[MiniStage] scene size %@ -> %@ (%@), waiting for the app", NSStringFromCGSize(self.shownSceneSize),
           NSStringFromCGSize(want), self.bundleIdentifier);
 
