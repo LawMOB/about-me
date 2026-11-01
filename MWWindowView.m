@@ -37,7 +37,13 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 
 // ---- Look & feel ---------------------------------------------------------------------------
 #define MW_TITLEBAR_H       32.0
-#define MW_CORNER_RADIUS    12.0
+// Window corner radius: set by the slider in Settings, cached because layout asks for it all the time.
+static CGFloat MWRadiusCache = -1;
+static CGFloat MWCornerRadiusValue(void) {
+    if (MWRadiusCache < 0) MWRadiusCache = [MWPrefs windowCornerRadius];
+    return MWRadiusCache;
+}
+#define MW_CORNER_RADIUS    MWCornerRadiusValue()
 #define MW_LIGHT_D          14.0     // traffic light diameter
 #define MW_LIGHT_GAP        8.0
 #define MW_LIGHT_LEFT       16.0
@@ -177,6 +183,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     chrome.layer.borderWidth = 0.5;
     chrome.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.35].CGColor;
     self.chromeView = chrome;
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mw_cornerPrefChanged)
+                                                 name:MWPrefsDidChangeNotification object:nil];
 
     // Content container
     UIView *mainView = [[UIView alloc] init];
@@ -1037,6 +1046,13 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 }
 
 #pragma mark - Full screen (green button)
+
+- (void)mw_cornerPrefChanged {
+    MWRadiusCache = -1;
+    if (self.isFullscreen) return;
+    self.chromeView.layer.cornerRadius = MW_CORNER_RADIUS;
+    [self setNeedsLayout];      // shadow path follows the radius
+}
 
 - (void)maxButtonAction:(id)sender {
     [self toggleFullscreenAnimated:YES];
