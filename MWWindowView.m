@@ -58,7 +58,9 @@ static BOOL MWLoadFrame(NSString *bundleID, CGRect *out) {
 #define MW_WINDOW_ASPECT_H  1.30
 // The app needs a moment to re-layout after a scene size change; until then the old size stays on screen.
 #define MW_SCENE_SWITCH_DELAY 0.30
-#define MW_CURTAIN_MAX        2.5
+#define MW_CURTAIN_MAX        3.5
+// If the app never answers a scene size request, trust it after this long.
+#define MW_SCENE_FALLBACK     2.5
 
 // ---- Resize handles (invisible, touch friendly) ---------------------------------------------
 #define MW_EDGE_OUT         12.0     // grab area outside the window
@@ -636,6 +638,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     if (!CGPointEqualToPoint(sv.layer.position, pos)) sv.layer.position = pos;
     CGAffineTransform t = CGAffineTransformMakeScale(sc, sc);
     if (!CGAffineTransformEqualToTransform(sv.transform, t)) sv.transform = t;
+
 }
 
 // Sends the scene size to the app. The on-screen mapping only moves to the new size once the app has ANSWERED
@@ -658,19 +661,34 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         }];
     }
 
+    // Moves the on-screen mapping to the new size (once per request).
     __weak typeof(self) weakSelf = self;
-    [self mw_pushSceneFrame:CGRectMake(0, 0, want.width, want.height) completion:^{
+    __block BOOL switched = NO;
+    void (^switchNow)(NSString *) = ^(NSString *why) {
+        MWWindowView *w = weakSelf;
+        if (!w || switched || token != w.sceneToken || w.closing) return;
+        switched = YES;
+        NSLog(@"[MiniStage] showing %@ at scene size %@ (%@)", w.bundleIdentifier, NSStringFromCGSize(want), why);
+        w.shownSceneSize = want;
+        [w mw_layoutContentCommit:NO];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf mw_dropCurtain]; });
+    };
+    __block BOOL answered = NO;
+    void (^send)(void) = ^{
         MWWindowView *w = weakSelf;
         if (!w || token != w.sceneToken || w.closing) return;
-        NSLog(@"[MiniStage] app answered scene size %@ (%@)", NSStringFromCGSize(want), w.bundleIdentifier);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MW_SCENE_SWITCH_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            MWWindowView *w2 = weakSelf;
-            if (!w2 || token != w2.sceneToken || w2.closing) return;
-            w2.shownSceneSize = want;
-            [w2 mw_layoutContentCommit:NO];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf mw_dropCurtain]; });
-        });
-    }];
+        [w mw_pushSceneFrame:CGRectMake(0, 0, want.width, want.height) completion:^{
+            if (answered) return;
+            answered = YES;
+            // the app has the new size: give it a moment to draw
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MW_SCENE_SWITCH_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ switchNow(@"app answered"); });
+        }];
+    };
+    send();
+    // A freshly launched / sleeping app may drop the first update: ask again.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (!answered) send(); });
+    // No answer at all: assume the app has taken the size (it normally has by now).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MW_SCENE_FALLBACK * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ switchNow(@"no answer, assuming"); });
 }
 
 // If SpringBoard (or the app) put the scene back to another size behind our back, ask again.
