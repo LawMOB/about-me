@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>A thin line on the screen edge. Swipe it inwards (away from the screen edge) to open the panel, then tap an app to open it in a window.</string>
+			<string>Swipe the line inward to open the panel. The line follows the screen edge in portrait and landscape. Tap an app to open or restore its window.</string>
 			<key>label</key>
 			<string>Edge sidebar</string>
 		</dict>
@@ -214,9 +214,9 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Window content mode decides how an app follows the window size.
+			<string>Use the rectangle button on the title bar to rotate supported apps. YouTube switches to landscape when you enter fullscreen video.
 
-Auto: apps that support resizing re-layout, all others are stretched to fill the window.
+Auto: resize the app to the window by default.
 Responsive: always re-layout the app (can crop apps that ignore the new size).
 Stretch: scale the whole screen to fill the window. Never cropped, but not pixel-proportional.
 Fit: keep the screen shape, black bars where needed.</string>
