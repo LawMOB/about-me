@@ -1,5 +1,7 @@
 #import "MWSceneHelper.h"
-#import <signal.h>
+#import "MWBackgrounderManager.h"
+#import "MWPassthroughWindow.h"
+#import "MWWindowView.h"
 
 @interface FBSSystemService : NSObject
 + (instancetype)sharedService;
@@ -27,8 +29,20 @@
 
 #pragma mark - Scene Lookup (multi-strategy)
 
+// Match a bundle token in a scene identifier such as sceneID:com.app-default.
+// Substring matching alone can accidentally select an extension or another app.
+static BOOL mw_matchesScene(NSString *candidate, NSString *identifier) {
+    if (![candidate isKindOfClass:NSString.class]) return NO;
+    NSRange match = [candidate rangeOfString:identifier];
+    if (match.location == NSNotFound) return NO;
+    if (match.location > 0 && [candidate characterAtIndex:match.location - 1] != ':') return NO;
+    if (NSMaxRange(match) == candidate.length) return YES;
+    unichar separator = [candidate characterAtIndex:NSMaxRange(match)];
+    return separator == ':' || separator == '-';
+}
+
 + (FBScene *)getFBScene:(NSString *)identifier {
-    if (!identifier) return nil;
+    if (!identifier.length) return nil;
 
     id manager = [self _sceneManager];
     if (!manager) return nil;
@@ -60,7 +74,7 @@
                 NSString *sid = nil;
                 if ([handle respondsToSelector:@selector(sceneIdentifier)])
                     sid = [handle performSelector:@selector(sceneIdentifier)];
-                if (sid && [sid containsString:identifier]) {
+                if (mw_matchesScene(sid, identifier)) {
                     if ([handle respondsToSelector:@selector(scene)]) {
                         id scene = [handle scene];
                         if (scene) return scene;
@@ -74,7 +88,7 @@
         for (id scene in [manager performSelector:@selector(allScenes)]) {
             if ([scene respondsToSelector:@selector(identifier)]) {
                 NSString *sid = [scene identifier];
-                if (sid && [sid containsString:identifier])
+                if (mw_matchesScene(sid, identifier))
                     return scene;
             }
         }
@@ -90,9 +104,9 @@
                 NSDictionary *dict = (NSDictionary *)value;
                 for (NSString *key in dict) {
                     if (![key isKindOfClass:[NSString class]]) continue;
-                    if ([key containsString:identifier]) {
+                    if (mw_matchesScene(key, identifier)) {
                         id candidate = dict[key];
-                        if ([candidate respondsToSelector:@selector(layerManager)] ||
+                        if ([candidate respondsToSelector:@selector(layerManager)] &&
                             [candidate respondsToSelector:@selector(identifier)]) {
                             free(ivars);
                             return candidate;
@@ -129,7 +143,7 @@
     id scene = dict[identifier];
     if (scene) return scene;
     for (NSString *key in [dict allKeys]) {
-        if ([key containsString:identifier])
+        if (mw_matchesScene(key, identifier))
             return dict[key];
     }
     return nil;
@@ -215,32 +229,11 @@
 
 #pragma mark - Terminate app
 
-static int mw_pidForApp(id app) {
-    if (!app) return 0;
-    int pid = 0;
-    @try {
-        if ([app respondsToSelector:@selector(pid)]) {
-            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[app methodSignatureForSelector:@selector(pid)]];
-            [inv setSelector:@selector(pid)]; [inv setTarget:app]; [inv invoke];
-            [inv getReturnValue:&pid];
-        }
-        if (pid <= 0 && [app respondsToSelector:@selector(processState)]) {
-            id ps = [app processState];
-            if (ps && [ps respondsToSelector:@selector(pid)]) {
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[ps methodSignatureForSelector:@selector(pid)]];
-                [inv setSelector:@selector(pid)]; [inv setTarget:ps]; [inv invoke];
-                [inv getReturnValue:&pid];
-            }
-        }
-    } @catch (NSException *e) {}
-    return pid;
-}
-
 + (void)terminateApp:(NSString *)bundleID {
     if (!bundleID.length || [bundleID isEqualToString:@"com.apple.springboard"]) return;
-
-    Class ctrl = NSClassFromString(@"SBApplicationController");
-    id app = ctrl ? [[ctrl sharedInstance] applicationWithBundleIdentifier:bundleID] : nil;
+    // Closing is delayed. A new window may already exist or be launching.
+    if ([[MWBackgrounderManager sharedInstance] isForeground:bundleID] ||
+        [MWPassthroughWindow windowViewForBundleID:bundleID]) return;
 
     // never kill the app the user is looking at right now
     @try {
@@ -253,9 +246,7 @@ static int mw_pidForApp(id app) {
 #pragma clang diagnostic pop
             if (front && [[front valueForKey:@"bundleIdentifier"] isEqualToString:bundleID]) return;
         }
-    } @catch (NSException *e) {}
-
-    int pid = mw_pidForApp(app);
+    } @catch (NSException *e) { return; }
 
     @try {
         Class svc = NSClassFromString(@"FBSSystemService");
@@ -264,16 +255,6 @@ static int mw_pidForApp(id app) {
         }
     } @catch (NSException *e) {
         NSLog(@"[MiniStage] terminateApplication exception: %@", e);
-    }
-
-    // Fallback: if the app is still alive a moment later, kill the process directly.
-    if (pid > 1) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            id again = ctrl ? [[ctrl sharedInstance] applicationWithBundleIdentifier:bundleID] : nil;
-            id ps = [again respondsToSelector:@selector(processState)] ? [again processState] : nil;
-            BOOL running = ps && [ps respondsToSelector:@selector(isRunning)] && [ps isRunning];
-            if (running && mw_pidForApp(again) == pid) kill(pid, SIGKILL);
-        });
     }
 }
 
@@ -290,8 +271,11 @@ static NSMutableDictionary *_keepAliveTimers = nil;
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 1.0 * NSEC_PER_SEC, 0.1 * NSEC_PER_SEC);
     dispatch_source_set_event_handler(timer, ^{
-        FBScene *scene = [self getFBScene:bundleID];
-        if (!scene) return;
+        FBScene *scene = [MWPassthroughWindow windowViewForBundleID:bundleID].scene;
+        if (!scene) {
+            [self stopKeepAliveForBundleID:bundleID];
+            return;
+        }
         [self setSceneForeground:scene foreground:YES];
     });
     dispatch_resume(timer);
