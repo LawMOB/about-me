@@ -22,10 +22,8 @@
 
 - (void)setDisplayTitle:(NSString *)title;
 
-- (void)updateContentViewFrame:(CGRect)frame;
 - (void)updateLayers;
-- (NSUInteger)contentViewOrientation;
-- (CGRect)contentViewFrame;
+- (void)mw_appDidExit;
 
 - (void)mw_presentAnimated;
 - (void)mw_bringToFront;
