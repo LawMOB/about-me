@@ -31,12 +31,10 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 - (BOOL)_shouldCreateContextAsSecure { return YES; }     // see MWPassthroughWindow
 @end
 
-// Edge zone: swipe inwards to open (no tap). Points are reported in the host's coordinate space,
-// so it also works when the host window is rotated.
+// The zone follows the host's rotation, so a swipe is always horizontal in local coordinates.
 @interface MWSidebarZone : UIView
 @property (nonatomic, assign) BOOL inwardIsPositive;     // YES when the sidebar is on the left edge
 @property (nonatomic, copy) void (^onSwipe)(void);
-@property (nonatomic, copy) CGPoint (^hostPoint)(UITouch *touch);
 @end
 
 @implementation MWSidebarZone {
@@ -44,16 +42,15 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     CGFloat _maxInward;
     BOOL _fired;
 }
-- (CGPoint)mw_point:(UITouch *)t { return self.hostPoint ? self.hostPoint(t) : [t locationInView:nil]; }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    _start = [self mw_point:[touches anyObject]];
+    _start = [[touches anyObject] locationInView:self];
     _maxInward = 0;
     _fired = NO;
     MWS_LOG(@"zone touchesBegan at %@", NSStringFromCGPoint(_start));
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_fired) return;
-    CGFloat dx = [self mw_point:[touches anyObject]].x - _start.x;
+    CGFloat dx = [[touches anyObject] locationInView:self].x - _start.x;
     CGFloat inward = self.inwardIsPositive ? dx : -dx;
     _maxInward = MAX(_maxInward, inward);
     if (inward > 5.0) {
@@ -138,8 +135,6 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     // the app). A near-invisible fill makes the whole zone a real touch target.
     _zone.backgroundColor = [UIColor colorWithWhite:0 alpha:0.02];
     _zone.onSwipe = ^{ [weakSelf openAnimated:YES]; };
-    _zone.hostPoint = ^CGPoint(UITouch *t) { return [weakSelf mw_hostPointForTouch:t]; };
-    _zone.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     _edgePan = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(mw_edgePan:)];
     _edgePan.edges = UIRectEdgeRight;
@@ -167,6 +162,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _scroll = [[UIScrollView alloc] init];
     _scroll.showsVerticalScrollIndicator = NO;
     _scroll.alwaysBounceVertical = NO;
+    _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [_panel.contentView addSubview:_scroll];
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(prefsChanged)
@@ -190,10 +186,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 - (void)mw_ensureZoneWindow {
     if (_zoneWindow) return;
-    UIWindowScene *scene = nil;
-    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-        if ([sc isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)sc; break; }
-    }
+    UIWindowScene *scene = self.window.windowScene;
     _zoneWindow = scene ? [[MWSidebarZoneWindow alloc] initWithWindowScene:scene]
                         : [[MWSidebarZoneWindow alloc] initWithFrame:CGRectZero];
     _zoneWindow.backgroundColor = [UIColor clearColor];
@@ -210,22 +203,6 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zoneWindow.hidden = NO;
 }
 
-// touch (in the zone window) -> host coordinates
-- (CGPoint)mw_hostPointForTouch:(UITouch *)t {
-    UIWindow *zw = t.window ?: _zoneWindow;
-    CGPoint screenPt = [zw convertPoint:[t locationInView:nil] toWindow:nil];
-    UIWindow *hw = self.window;
-    if (!hw) return screenPt;
-    return [self convertPoint:[hw convertPoint:screenPt fromWindow:nil] fromView:nil];
-}
-
-// host rect -> zone window coordinates (works while the host window is rotated)
-- (CGRect)mw_zoneWindowRectFromHostRect:(CGRect)r {
-    CGRect inHostWindow = [self convertRect:r toView:nil];
-    UIWindow *hw = self.window;
-    return hw ? [hw convertRect:inHostWindow toWindow:nil] : inHostWindow;
-}
-
 - (void)raise {
     UIView *host = self.superview;
     if (host && host.subviews.lastObject != self) [host bringSubviewToFront:self];
@@ -233,6 +210,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 - (void)hostBoundsDidChange {
     if (!self.superview) return;
+    if (!CGRectEqualToRect(self.frame, self.superview.bounds)) self.frame = self.superview.bounds;
     [self setNeedsLayout];
 }
 
@@ -258,22 +236,25 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 - (CGRect)mw_zoneFrame {
     CGSize s = self.bounds.size;
-    UIEdgeInsets in = self.safeAreaInsets;
-    CGFloat top = in.top + 20.0;
-    CGFloat free = MAX(0, s.height - in.top - in.bottom - 40.0 - MW_ZONE_H);
-    CGFloat y = round(top + free * [MWPrefs sidebarOffset]);
-    return CGRectMake([self mw_onLeft] ? 0 : s.width - MW_ZONE_W, y, MW_ZONE_W, MW_ZONE_H);
+    UIEdgeInsets in = [MWPassthroughWindow hostSafeAreaInsets];
+    CGFloat available = MAX(0, s.height - in.top - in.bottom);
+    CGFloat height = MIN(MW_ZONE_H, available);
+    CGFloat margin = MIN(20.0, (available - height) / 2.0);
+    CGFloat free = available - height - 2.0 * margin;
+    CGFloat y = round(in.top + margin + free * [MWPrefs sidebarOffset]);
+    CGFloat x = [self mw_onLeft] ? in.left : s.width - in.right - MW_ZONE_W;
+    return CGRectMake(x, y, MW_ZONE_W, height);
 }
 
 - (CGRect)mw_openPanelFrame {
     CGSize s = self.bounds.size;
-    UIEdgeInsets in = self.safeAreaInsets;
+    UIEdgeInsets in = [MWPassthroughWindow hostSafeAreaInsets];
     CGFloat minY = in.top + 10.0;
     CGFloat maxY = s.height - in.bottom - 10.0;
     CGFloat h = MIN(_panelHeight, MAX(0, maxY - minY));
     CGFloat midY = CGRectGetMidY([self mw_zoneFrame]);
     CGFloat y = MAX(minY, MIN(midY - h / 2.0, maxY - h));
-    CGFloat x = [self mw_onLeft] ? MW_PANEL_MARGIN : s.width - MW_PANEL_W - MW_PANEL_MARGIN;
+    CGFloat x = [self mw_onLeft] ? in.left + MW_PANEL_MARGIN : s.width - in.right - MW_PANEL_W - MW_PANEL_MARGIN;
     return CGRectMake(round(x), round(y), MW_PANEL_W, round(h));
 }
 
@@ -284,20 +265,30 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     CGRect zf = [self mw_zoneFrame];
     BOOL left = [self mw_onLeft];
     _zone.inwardIsPositive = left;
-    UIRectEdge edge = left ? UIRectEdgeLeft : UIRectEdgeRight;
-    if (_edgePan.edges != edge) _edgePan.edges = edge;
-
-    if (_zoneWindow && self.window) {
-        CGRect screenRect = [self mw_zoneWindowRectFromHostRect:zf];
+    if (_zoneWindow && self.window && !CGRectIsEmpty(zf)) {
+        // UIKit positions windows in scene coordinates. Keep the hit window as
+        // small as the handle's touch zone and rotate its content like the host.
+        id<UICoordinateSpace> space = self.window.windowScene.coordinateSpace ?: self.window.screen.coordinateSpace;
+        CGRect screenRect = [self convertRect:zf toCoordinateSpace:space];
         if (!CGRectEqualToRect(_zoneWindow.frame, screenRect)) _zoneWindow.frame = screenRect;
-        _zone.frame = _zone.superview.bounds;
+        [_zoneWindow layoutIfNeeded];
+        CGAffineTransform rotation = self.superview.transform;
+        _zone.bounds = (CGRect){ CGPointZero, zf.size };
+        _zone.center = CGPointMake(CGRectGetMidX(_zone.superview.bounds), CGRectGetMidY(_zone.superview.bounds));
+        _zone.transform = rotation;
 
-        CGFloat hw = MW_HANDLE_W, hh = MW_HANDLE_H;
-        CGRect handleHost = CGRectMake(zf.origin.x + (left ? 2.0 : MW_ZONE_W - hw - 2.0),
-                                       zf.origin.y + (MW_ZONE_H - hh) / 2.0, hw, hh);
-        CGRect hs = [self mw_zoneWindowRectFromHostRect:handleHost];
-        _handle.frame = [_zoneWindow convertRect:hs fromWindow:nil];
-        _handle.layer.cornerRadius = MIN(_handle.bounds.size.width, _handle.bounds.size.height) / 2.0;
+        // The system gesture recognizer uses the screen's edge, even though the
+        // raw touches delivered to the zone use its rotated local coordinates.
+        CGPoint outward = CGPointApplyAffineTransform(CGPointMake(left ? -1 : 1, 0), rotation);
+        UIRectEdge edge = fabs(outward.x) > fabs(outward.y)
+            ? (outward.x < 0 ? UIRectEdgeLeft : UIRectEdgeRight)
+            : (outward.y < 0 ? UIRectEdgeTop : UIRectEdgeBottom);
+        if (_edgePan.edges != edge) _edgePan.edges = edge;
+
+        CGFloat hw = MW_HANDLE_W, hh = MIN(MW_HANDLE_H, zf.size.height);
+        _handle.frame = CGRectMake(left ? 2.0 : zf.size.width - hw - 2.0,
+                                   (zf.size.height - hh) / 2.0, hw, hh);
+        _handle.layer.cornerRadius = MIN(hw, hh) / 2.0;
     }
     _panel.layer.cornerRadius = MWPS(24.0);
 
@@ -349,12 +340,10 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     NSMutableArray<NSString *> *recents = [NSMutableArray array];
     // Minimized windows live here now (the dock was removed): always listed, never trimmed.
     NSUInteger minimizedCount = 0;
-    if (source != 1) {
-        for (NSString *bid in [MWPassthroughWindow minimizedBundleIDs]) {
-            if ([favs containsObject:bid]) continue;
-            [recents addObject:bid];
-            minimizedCount++;
-        }
+    for (NSString *bid in [MWPassthroughWindow minimizedBundleIDs]) {
+        if ([favs containsObject:bid]) continue;
+        [recents addObject:bid];
+        minimizedCount++;
     }
     if (source != 1) {
         for (NSString *bid in MWRecentBundleIDs((NSUInteger)[MWPrefs sidebarRecentCount] + favs.count + minimizedCount)) {
