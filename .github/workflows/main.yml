@@ -16,6 +16,12 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Test window geometry
+        run: |
+          xcrun --sdk macosx clang -std=c11 -Wall -Wextra tests/WindowLayout.c \
+            -framework CoreGraphics -o "$RUNNER_TEMP/window-layout"
+          "$RUNNER_TEMP/window-layout"
+
       - name: Install dependencies (ldid, dpkg)
         run: brew install ldid dpkg
 
@@ -35,8 +41,15 @@ jobs:
         run: |
           make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
 
-      - name: Show output
-        run: ls -la packages/
+      - name: Verify packaged tweaks
+        run: |
+          stage="$RUNNER_TEMP/ministage-deb"
+          dpkg-deb -x packages/*.deb "$stage"
+          for tweak in MiniStage MiniStageYouTube; do
+            dylib=$(find "$stage" -type f -name "$tweak.dylib")
+            test -s "$dylib"
+            plutil -lint "${dylib%.dylib}.plist"
+          done
 
       - name: Upload .deb
         uses: actions/upload-artifact@v4
@@ -44,4 +57,3 @@ jobs:
           name: MiniStage-roothide-deb
           path: packages/*.deb
           if-no-files-found: error
-          
