@@ -7,8 +7,6 @@
 
 @interface MWPassthroughWindow : UIWindow
 
-@property (nonatomic) NSInteger initOrientation;
-
 + (instancetype)sharedInstance;
 + (void)setSharedInstance:(MWPassthroughWindow *)instance;
 + (BOOL)isWindowed:(NSString *)bundleID;
@@ -17,6 +15,8 @@
 + (void)notifyUpdateLayers;
 
 + (UIView *)hostView;
++ (UIInterfaceOrientation)hostOrientation;
++ (UIEdgeInsets)hostSafeAreaInsets;
 + (MWWindowView *)windowViewForBundleID:(NSString *)bundleID;
 + (void)notifyHostBoundsChanged;
 + (NSArray<NSString *> *)minimizedBundleIDs;   // apps whose window is currently minimized
