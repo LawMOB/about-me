@@ -2,7 +2,7 @@
 
 // How the app inside a window follows the window size
 typedef NS_ENUM(NSInteger, MWWindowMode) {
-    MWWindowModeAuto       = 0,   // responsive for apps that support it, stretch for the rest
+    MWWindowModeAuto       = 0,   // responsive by default; honors per-app overrides
     MWWindowModeResponsive = 1,   // scene is resized to the window (app relayouts)
     MWWindowModeStretch    = 2,   // whole screen scaled to fill the window (no bars, no cropping)
     MWWindowModeFit        = 3,   // whole screen scaled uniformly, black bars if the shape differs
