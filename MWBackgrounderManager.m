@@ -1,6 +1,10 @@
 #import "MWBackgrounderManager.h"
 
-@implementation MWBackgrounderManager
+@implementation MWBackgrounderManager {
+    // A pending launch reserves its bundle, then gets the exact hosted scene ID.
+    // FrontBoard queries this state from queues other than the UI queue.
+    NSMutableDictionary<NSString *, NSString *> *_sceneIDs;
+}
 
 + (instancetype)sharedInstance {
     static MWBackgrounderManager *instance;
@@ -12,52 +16,43 @@
 }
 
 - (instancetype)init {
-    if ((self = [super init])) {
-        _foregroundBundleIDs = [NSMutableArray array];
-        _foregroundSceneIDs = [NSMutableArray array];
-    }
+    if ((self = [super init])) _sceneIDs = [NSMutableDictionary dictionary];
     return self;
 }
 
 - (void)setForeground:(NSString *)bundleID enabled:(BOOL)enabled {
-    if (!bundleID) return;
-    // keep the list free of duplicates so a single "disable" really releases the app
-    [self.foregroundBundleIDs removeObject:bundleID];
-    if (enabled)
-        [self.foregroundBundleIDs addObject:bundleID];
+    if (!bundleID.length) return;
+    @synchronized (self) {
+        if (!enabled) [_sceneIDs removeObjectForKey:bundleID];
+        else if (!_sceneIDs[bundleID]) _sceneIDs[bundleID] = @"";
+    }
 }
 
 - (BOOL)isForeground:(NSString *)bundleID {
-    if (!bundleID) return NO;
-    return [self.foregroundBundleIDs containsObject:bundleID];
+    if (!bundleID.length) return NO;
+    @synchronized (self) { return _sceneIDs[bundleID] != nil; }
 }
 
-- (void)setForegroundSceneID:(NSString *)sceneID enabled:(BOOL)enabled {
-    if (!sceneID) return;
-    [self.foregroundSceneIDs removeObject:sceneID];
-    if (enabled)
-        [self.foregroundSceneIDs addObject:sceneID];
+- (void)setForegroundSceneID:(NSString *)sceneID forBundleID:(NSString *)bundleID {
+    if (!bundleID.length || ![sceneID isKindOfClass:NSString.class] || !sceneID.length) return;
+    @synchronized (self) {
+        if (_sceneIDs[bundleID]) _sceneIDs[bundleID] = [sceneID copy];
+    }
 }
 
 - (BOOL)isForegroundScene:(NSString *)sceneID {
-    if (!sceneID) return NO;
-    return [self.foregroundSceneIDs containsObject:sceneID];
+    if (![sceneID isKindOfClass:NSString.class] || !sceneID.length) return NO;
+    @synchronized (self) {
+        for (NSString *bundleID in _sceneIDs) {
+            if ([_sceneIDs[bundleID] isEqualToString:sceneID]) return YES;
+        }
+        return NO;
+    }
 }
 
 - (BOOL)shouldKeepForeground:(FBScene *)scene {
-    NSString *identifier = MW_GetIvar(scene, "_identifier");
-    if (!identifier && [scene respondsToSelector:@selector(identifier)]) {
-        identifier = [scene identifier];
-    }
-    if (!identifier) return NO;
-
-    for (NSString *bid in self.foregroundBundleIDs) {
-        if ([identifier containsString:bid]) return YES;
-    }
-    for (NSString *sid in self.foregroundSceneIDs) {
-        if ([sid isEqualToString:identifier]) return YES;
-    }
-    return NO;
+    if (![scene respondsToSelector:@selector(identifier)]) return NO;
+    return [self isForegroundScene:scene.identifier];
 }
 
 @end
