@@ -112,7 +112,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 - (void)updateGrip {
     CAShapeLayer *line = (CAShapeLayer *)self.layer;
     if (!line.strokeColor) return;
-    // Draw the upper left grip once per radius change and mirror it for the other corners.
+    if (_edges & MWEdgeTop) { line.path = NULL; line.strokeColor = UIColor.clearColor.CGColor; return; }
+    line.strokeColor = UIColor.whiteColor.CGColor;
+    // Draw the lower left grip once per radius change and mirror it for the other corners.
     CGFloat inset = MW_EDGE_OUT + 3.5, tip = MW_CORNER_HANDLE - 2.0;
     CGFloat radius = MIN(tip - inset, MAX(9.0, MW_CORNER_RADIUS - 3.5));
     UIBezierPath *path = [UIBezierPath bezierPath];
@@ -526,7 +528,10 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     BOOL rotating = self.requestedOrientation && self.requestedOrientation != self.layoutOrientation;
     [self mw_syncSceneGeometry];
     CGRect safeBounds = [self mw_safeBounds];
-    CGRect frame = self.isFullscreen ? safeBounds : MWFitFrame(self.normalFrame, safeBounds);
+    UIEdgeInsets insets = [MWPassthroughWindow hostSafeAreaInsets];
+    CGRect fullscreenBounds = CGRectMake(0, insets.top, self.superview.bounds.size.width,
+                                         MAX(0, self.superview.bounds.size.height - insets.top - insets.bottom));
+    CGRect frame = self.isFullscreen ? fullscreenBounds : MWFitFrame(self.normalFrame, safeBounds);
     void (^changes)(void) = ^{
         self.frame = frame;
         self.chromeView.layer.cornerRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
