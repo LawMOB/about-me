@@ -1,6 +1,3 @@
-#import <mach/mach.h>
-#import <sys/signal.h>
-#import <objc/message.h>
 #import "MWHeaders.h"
 #import "MWWindowView.h"
 #import "MWPassthroughWindow.h"
@@ -12,8 +9,8 @@
 
 #define MW_LOG(fmt, ...) NSLog(@"[MiniStage] " fmt, ##__VA_ARGS__)
 
-// Static retention for RBSAssertions — prevents ARC from releasing them
-static NSMutableDictionary *_activeAssertions = nil;
+// A single main-queue timer per launch, shared by sidebar, shortcut and switcher.
+static NSMutableDictionary<NSString *, dispatch_source_t> *mw_pendingLaunches;
 
 static void mw_recordMRU(NSString *bundleID);
 
@@ -122,165 +119,41 @@ static _UISceneLayerHostContainerView *mw_createSceneContainer(FBScene *scene) {
     return container;
 }
 
-// Helper: create a windowed view from a bundle ID
-static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
-    if (!bundleID) return;
-    MW_LOG(@"Creating window for %@ (scene: %@)", bundleID, sceneID);
-    mw_recordMRU(bundleID);
-
-    [[MWBackgrounderManager sharedInstance] setForegroundSceneID:(sceneID ?: bundleID) enabled:YES];
-    [[MWBackgrounderManager sharedInstance] setForeground:bundleID enabled:YES];
-    [MWSceneHelper wakeUpScene:bundleID];
-
-    MWPassthroughWindow *hostWindow = [MWPassthroughWindow sharedInstance];
-    if (!hostWindow) {
-        MW_LOG(@"ERROR: No host window");
-        return;
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        FBScene *scene = [MWSceneHelper getFBScene:bundleID];
-        MW_LOG(@"Scene lookup result: %@", scene);
-        if (!scene && sceneID) {
-            scene = [MWSceneHelper getFBScene:sceneID];
-            MW_LOG(@"Scene retry with sceneID: %@", scene);
-        }
-        if (!scene) {
-            MW_LOG(@"ERROR: Could not find FBScene for %@", bundleID);
-            return;
-        }
-
-        // Wake up scene AGAIN right before creating container
-        [MWSceneHelper setSceneForeground:scene foreground:YES];
-
-        UIView *contentView = nil;
-        _UISceneLayerHostContainerView *container = mw_createSceneContainer(scene);
-        MW_LOG(@"Container created: %@", container);
-
-        if (container) {
-            id containerScene = [container scene];
-            if (containerScene && [containerScene respondsToSelector:@selector(layerManager)]) {
-                id layerManager = [containerScene layerManager];
-                NSArray *layers = [layerManager layers];
-                MW_LOG(@"Scene layers count: %lu", (unsigned long)[layers count]);
-                if ([layers count] > 0 && [container respondsToSelector:@selector(_createHostViewForLayer:)]) {
-                    for (id layer in layers) {
-                        UIView *hostView = [container _createHostViewForLayer:layer];
-                        if (hostView) {
-                            hostView.frame = container.frame;
-                            [container addSubview:hostView];
-                        }
-                    }
-                }
-            }
-            contentView = container;
-        }
-
-        if (!contentView) {
-            contentView = [MWSceneHelper createLayerHostView:bundleID];
-        }
-        if (!contentView) {
-            MW_LOG(@"ERROR: Could not create content view for %@", bundleID);
-            return;
-        }
-
+static BOOL mw_createWindowForApp(NSString *bundleID, FBScene *scene) {
+    UIView *targetView = [MWPassthroughWindow hostView];
+    if (!targetView) return NO;
+    MWWindowView *windowView = nil;
+    @try {
+        UIView *contentView = mw_createSceneContainer(scene);
+        if (!contentView) return NO;
         contentView.frame = [UIScreen mainScreen].bounds;
-
-        MWWindowView *windowView = [[MWWindowView alloc] initWithContentView:contentView
-                                                                  identifier:bundleID
-                                                                       scene:scene];
+        windowView = [[MWWindowView alloc] initWithContentView:contentView identifier:bundleID scene:scene];
+        if (!windowView) return NO;
 
         Class sbAppCtrl = NSClassFromString(@"SBApplicationController");
         SBApplication *app = [[sbAppCtrl sharedInstance] applicationWithBundleIdentifier:bundleID];
         [windowView setDisplayTitle:app.displayName ?: bundleID];
-
-        UIView *targetView = [MWPassthroughWindow hostView] ?: (UIView *)hostWindow;
         [targetView addSubview:windowView];
+        [MWSceneHelper setSceneForeground:scene foreground:YES];
         [windowView mw_presentAnimated];
+        [windowView updateLayers];
         [MWPassthroughWindow addWindowedId:bundleID];
-
-        // Start keep-alive timer
+        // Use the same assertion path for a new window and for a restored window.
+        windowView.processAssertion = [MWSceneHelper acquireKeepAliveAssertionForBundleID:bundleID];
         [MWSceneHelper startKeepAliveForBundleID:bundleID];
+        mw_recordMRU(bundleID);
+    } @catch (NSException *e) {
+        MW_LOG(@"Could not create window for %@: %@", bundleID, e);
+        [windowView mw_appDidExit];
+        return NO;
+    }
 
-        MW_LOG(@"Window created successfully for %@", bundleID);
-
-        // Acquire RBSAssertion to prevent kernel-level process suspension
-        @try {
-            Class sbAppCtrl2 = NSClassFromString(@"SBApplicationController");
-            SBApplication *theApp = [[sbAppCtrl2 sharedInstance] applicationWithBundleIdentifier:bundleID];
-            int pid = 0;
-            if ([theApp respondsToSelector:@selector(pid)]) {
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:
-                    [theApp methodSignatureForSelector:@selector(pid)]];
-                [inv setSelector:@selector(pid)]; [inv setTarget:theApp]; [inv invoke];
-                [inv getReturnValue:&pid];
-            }
-            if (pid <= 0 && [theApp respondsToSelector:@selector(processState)]) {
-                id ps = [theApp processState];
-                if (ps && [ps respondsToSelector:@selector(pid)]) {
-                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:
-                        [ps methodSignatureForSelector:@selector(pid)]];
-                    [inv setSelector:@selector(pid)]; [inv setTarget:ps]; [inv invoke];
-                    [inv getReturnValue:&pid];
-                }
-            }
-            MW_LOG(@"App %@ PID: %d", bundleID, pid);
-
-            if (pid > 0) {
-                Class rbsTargetClass = NSClassFromString(@"RBSTarget");
-                Class rbsLegacyAttrClass = NSClassFromString(@"RBSLegacyAttribute");
-                Class rbsAssertionClass = NSClassFromString(@"RBSAssertion");
-
-                if (rbsTargetClass && rbsLegacyAttrClass && rbsAssertionClass) {
-                    id target = ((id (*)(id, SEL, int))objc_msgSend)(rbsTargetClass, @selector(targetWithPid:), pid);
-                    NSUInteger flags = BKSProcessAssertionPreventTaskSuspend |
-                                       BKSProcessAssertionPreventTaskThrottleDown |
-                                       BKSProcessAssertionWantsForegroundResourcePriority |
-                                       BKSProcessAssertionPreventThrottleDownUI;
-                    id attr = ((id (*)(id, SEL, unsigned int, NSUInteger))objc_msgSend)(rbsLegacyAttrClass, @selector(attributeWithReason:flags:), BKSProcessAssertionReasonBackgroundUI, flags);
-                    id assertion = [[rbsAssertionClass alloc] initWithExplanation:@"MiniStage keeping app alive"
-                                                                                     target:target
-                                                                                 attributes:@[attr]];
-                    NSError *error = nil;
-                    BOOL acquired = [assertion acquireWithError:&error];
-                    if (acquired) {
-                        windowView.processAssertion = assertion;
-                        if (!_activeAssertions) _activeAssertions = [NSMutableDictionary new];
-                        _activeAssertions[bundleID] = assertion;
-                        MW_LOG(@"RBSAssertion acquired AND retained for PID %d: %@", pid, assertion);
-
-                        // Resume the process using Mach task_resume
-                        mach_port_t task = MACH_PORT_NULL;
-                        kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
-                        if (kr == KERN_SUCCESS && task != MACH_PORT_NULL) {
-                            kr = task_resume(task);
-                            MW_LOG(@"task_resume(%d) = %d", pid, kr);
-                            mach_port_deallocate(mach_task_self(), task);
-                        } else {
-                            MW_LOG(@"task_for_pid(%d) failed: %d", pid, kr);
-                            kill(pid, SIGCONT);
-                            MW_LOG(@"Sent SIGCONT to %d", pid);
-                        }
-                    } else {
-                        MW_LOG(@"RBSAssertion FAILED for PID %d: %@", pid, error);
-                    }
-                } else {
-                    MW_LOG(@"RBS classes missing: target=%d attr=%d assertion=%d",
-                           rbsTargetClass != nil, rbsLegacyAttrClass != nil, rbsAssertionClass != nil);
-                }
-            } else {
-                MW_LOG(@"Could not get PID for %@", bundleID);
-            }
-        } @catch (NSException *e) {
-            MW_LOG(@"RBSAssertion exception: %@", e);
-        }
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    // On cold launch the scene can exist before its first layers arrive.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (windowView.superview && windowView.isOpen && !windowView.contentView.subviews.count)
             [windowView updateLayers];
-            [windowView setNeedsLayout];
-            [windowView layoutIfNeeded];
-        });
     });
+    return YES;
 }
 
 // ============================================================
@@ -332,55 +205,69 @@ NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit) {
     return out;
 }
 
-static void mw_launchAndWindow(NSString *bundleID) {
-    static NSMutableSet<NSString *> *pending = nil;
-    if (!pending) pending = [NSMutableSet set];
-    if ([pending containsObject:bundleID]) return;
-    [pending addObject:bundleID];
-
-    [(SpringBoard *)[UIApplication sharedApplication] launchApplicationWithIdentifier:bundleID suspended:YES];
-
-    __block dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 0.3 * NSEC_PER_SEC, 0);
-    __block int attempts = 0;
-    dispatch_source_set_event_handler(timer, ^{
-        attempts++;
-        if (attempts > 20) {
-            MW_LOG(@"Timed out waiting for scene for %@", bundleID);
-            dispatch_source_cancel(timer);
-            timer = nil;
-            [pending removeObject:bundleID];
-            return;
-        }
-
-        FBScene *scene = [MWSceneHelper getFBScene:bundleID];
-        if (!scene) return;
-
-        NSString *sceneID = nil;
-        if ([scene respondsToSelector:@selector(identifier)])
-            sceneID = [scene identifier];
-        if (!sceneID) return;
-
-        MW_LOG(@"Scene found: %@ for %@", sceneID, bundleID);
-        dispatch_source_cancel(timer);
-        timer = nil;
-        [pending removeObject:bundleID];
-
-        mw_createWindowForApp(bundleID, sceneID);
-    });
-    dispatch_resume(timer);
+static void mw_finishLaunch(NSString *bundleID, BOOL opened) {
+    dispatch_source_t timer = mw_pendingLaunches[bundleID];
+    if (!timer) return;
+    dispatch_source_cancel(timer);
+    [mw_pendingLaunches removeObjectForKey:bundleID];
+    if (!opened) [[MWBackgrounderManager sharedInstance] setForeground:bundleID enabled:NO];
 }
 
-void MWOpenAppInWindow(NSString *bundleID) {
-    if (!bundleID.length) return;
-
+static void mw_openWindow(NSString *bundleID, NSString *sceneID, BOOL launch) {
+    if (!bundleID.length || [bundleID isEqualToString:@"com.apple.springboard"]) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ mw_openWindow(bundleID, sceneID, launch); });
+        return;
+    }
+    if (mw_pendingLaunches[bundleID]) return;
     MWWindowView *existing = [MWPassthroughWindow windowViewForBundleID:bundleID];
     if (existing) {
         if (existing.isMinimized) [existing restoreAnimated:YES];
         else [existing mw_bringToFront];
         return;
     }
-    mw_launchAndWindow(bundleID);
+    if (![MWPassthroughWindow hostView]) return;
+
+    MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!timer) return;
+    mw_pendingLaunches[bundleID] = timer;
+    [mgr setForeground:bundleID enabled:YES];
+    [mgr setForegroundSceneID:sceneID forBundleID:bundleID];
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 300 * NSEC_PER_MSEC, 0);
+    __block int attempts = 0;
+    dispatch_source_set_event_handler(timer, ^{
+        @try {
+            FBScene *scene = sceneID.length ? [MWSceneHelper getFBScene:sceneID] : nil;
+            if (!scene) scene = [MWSceneHelper getFBScene:bundleID];
+            if (![scene respondsToSelector:@selector(identifier)] || !scene.identifier.length) {
+                if (++attempts < 20) return;
+                MW_LOG(@"Timed out waiting for scene for %@", bundleID);
+            } else {
+                [mgr setForegroundSceneID:scene.identifier forBundleID:bundleID];
+                if (mw_createWindowForApp(bundleID, scene)) {
+                    mw_finishLaunch(bundleID, YES);
+                    return;
+                }
+            }
+        } @catch (NSException *e) {
+            MW_LOG(@"Launch failed for %@: %@", bundleID, e);
+        }
+        mw_finishLaunch(bundleID, NO);
+    });
+    dispatch_resume(timer);
+    if (launch) {
+        @try {
+            [(SpringBoard *)UIApplication.sharedApplication launchApplicationWithIdentifier:bundleID suspended:YES];
+        } @catch (NSException *e) {
+            MW_LOG(@"Could not launch %@: %@", bundleID, e);
+            mw_finishLaunch(bundleID, NO);
+        }
+    }
+}
+
+void MWOpenAppInWindow(NSString *bundleID) {
+    mw_openWindow(bundleID, nil, YES);
 }
 
 // ============================================================
@@ -481,7 +368,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
         return;
     }
 
-    mw_createWindowForApp(bundleID, sceneID);
+    mw_openWindow(bundleID, sceneID, NO);
 
     Class mainSwitcher = NSClassFromString(@"SBMainSwitcherViewController");
     if (mainSwitcher) {
@@ -527,7 +414,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
     id processState = [app processState];
     if (!processState || ![processState isRunning]) return;
 
-    mw_createWindowForApp(bundleID, sceneID);
+    mw_openWindow(bundleID, sceneID, NO);
 
     Class mainSwitcher = NSClassFromString(@"SBMainSwitcherViewController");
     if (mainSwitcher) {
@@ -548,130 +435,50 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
 %hook FBScene
 - (void)updateSettings:(id)settings withTransitionContext:(id)ctx completion:(id)completion {
-    MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
-    if ([mgr shouldKeepForeground:self]) {
+    // At this point the owning scene is known. A mutable settings object by
+    // itself can be anonymous, so never change deactivation for all apps.
+    if ([[MWBackgrounderManager sharedInstance] shouldKeepForeground:self]) {
         @try {
-            id mutableSettings = [settings mutableCopy];
-            if (mutableSettings && [mutableSettings respondsToSelector:@selector(setForeground:)]) {
-                [mutableSettings setForeground:YES];
-                %orig(mutableSettings, ctx, completion);
-                return;
-            }
-        } @catch (NSException *e) {}
-    }
-    %orig;
-}
-%end
-
-// ============================================================
-#pragma mark - UIMutableApplicationSceneSettings
-// ============================================================
-
-%hook UIMutableApplicationSceneSettings
-- (void)setDeactivationReasons:(unsigned long long)reasons {
-    if (reasons != 0) {
-        MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
-
-        NSString *identifier = nil;
-        for (NSString *name in @[@"_identifier", @"_sceneIdentifier", @"_bundleIdentifier"]) {
-            identifier = MW_GetIvar(self, [name UTF8String]);
-            if (identifier) break;
-        }
-        if (!identifier && [self respondsToSelector:@selector(identifier)])
-            identifier = [(id)self identifier];
-
-        if (identifier) {
-            for (NSString *bid in mgr.foregroundBundleIDs) {
-                if ([identifier containsString:bid]) {
-                    %orig(0);
-                    return;
-                }
-            }
-            for (NSString *sid in mgr.foregroundSceneIDs) {
-                if ([sid isEqualToString:identifier]) {
-                    %orig(0);
-                    return;
-                }
-            }
-        } else if ([mgr.foregroundBundleIDs count] > 0) {
-            %orig(0);
-            return;
+            id copy = [settings mutableCopy];
+            if ([copy respondsToSelector:@selector(setForeground:)]) [copy setForeground:YES];
+            if ([copy respondsToSelector:@selector(setDeactivationReasons:)]) [copy setDeactivationReasons:0];
+            if (copy) settings = copy;
+        } @catch (NSException *e) {
+            MW_LOG(@"Could not update foreground settings: %@", e);
         }
     }
-    %orig;
+    %orig(settings, ctx, completion);
 }
 %end
-
-// ============================================================
-#pragma mark - SBApplication: Clean up on exit
-// ============================================================
 
 %hook SBApplication
 - (void)_didExitWithContext:(id)ctx {
-    MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
-    if ([self respondsToSelector:@selector(bundleIdentifier)]) {
-        NSString *bid = [self bundleIdentifier];
-        if (bid) {
-            [mgr setForeground:bid enabled:NO];
-            [MWPassthroughWindow removeWindowedId:bid];
-            id assertion = _activeAssertions[bid];
-            if (assertion && [assertion respondsToSelector:@selector(invalidate)])
-                [assertion invalidate];
-            [_activeAssertions removeObjectForKey:bid];
-        }
+    NSString *bundleID = [self.bundleIdentifier copy];
+    // A minimized non-music app can exit while it is no longer kept foreground.
+    if (bundleID.length) {
+        void (^cleanup)(void) = ^{
+            mw_finishLaunch(bundleID, NO);
+            [[MWPassthroughWindow windowViewForBundleID:bundleID] mw_appDidExit];
+        };
+        if ([NSThread isMainThread]) cleanup();
+        else dispatch_async(dispatch_get_main_queue(), cleanup);
     }
     %orig;
 }
 %end
-
-// ============================================================
-#pragma mark - _UISceneHostingActivationStateHostComponent
-// ============================================================
 
 %hook _UISceneHostingActivationStateHostComponent
 - (void)setForeground:(BOOL)fg {
-    if (!fg) {
-        MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
-        if ([mgr.foregroundBundleIDs count] > 0 || [mgr.foregroundSceneIDs count] > 0) {
-            @try {
-                id hostScene = nil;
-                if ([self respondsToSelector:@selector(hostScene)])
-                    hostScene = [self hostScene];
-
-                NSString *sceneId = nil;
-                if (hostScene) {
-                    if ([hostScene respondsToSelector:@selector(persistentIdentifier)]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                        sceneId = [hostScene performSelector:@selector(persistentIdentifier)];
-#pragma clang diagnostic pop
-                    }
-                }
-
-                if (sceneId) {
-                    for (NSString *bid in mgr.foregroundBundleIDs) {
-                        if ([sceneId containsString:bid]) {
-                            %orig(YES);
-                            return;
-                        }
-                    }
-                    for (NSString *sid in mgr.foregroundSceneIDs) {
-                        if ([sceneId containsString:sid]) {
-                            %orig(YES);
-                            return;
-                        }
-                    }
-                }
-            } @catch (NSException *e) {}
+    if (!fg && [self respondsToSelector:@selector(hostScene)]) {
+        id scene = [self hostScene];
+        if ([scene respondsToSelector:@selector(persistentIdentifier)]) {
+            NSString *identifier = [scene performSelector:@selector(persistentIdentifier)];
+            fg = [[MWBackgrounderManager sharedInstance] isForegroundScene:identifier];
         }
     }
-    %orig;
+    %orig(fg);
 }
 %end
-
-// ============================================================
-#pragma mark - FBSceneLayerManager
-// ============================================================
 
 %hook FBSceneLayerManager
 - (void)_setLayers:(id)layers {
@@ -733,7 +540,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
 %ctor {
     @autoreleasepool {
-        _activeAssertions = [NSMutableDictionary new];
+        mw_pendingLaunches = [NSMutableDictionary dictionary];
         [MWBackgrounderManager sharedInstance];
         MW_LOG(@"Loaded (iOS %@)", [[UIDevice currentDevice] systemVersion]);
         %init;
