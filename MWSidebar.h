@@ -8,7 +8,7 @@ extern NSArray<NSString *> *MWRecentBundleIDs(NSUInteger limit);
 extern void MWOpenAppInWindow(NSString *bundleID);
 
 // Edge sidebar (like the Xiaomi smart sidebar): a thin handle on the left/right screen edge.
-// Swipe the handle inwards (or tap it) to get a panel with favorite and recent apps;
+// Swipe the handle inwards to get a panel with favorite and recent apps;
 // tap an app to open it in a window.
 @interface MWSidebar : UIView
 
