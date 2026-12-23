@@ -11,6 +11,10 @@
 
 + (instancetype)sharedInstance;
 + (void)setSharedInstance:(MWPassthroughWindow *)instance;
++ (MWPassthroughWindow *)keyboardWindow;
++ (void)setKeyboardWindow:(MWPassthroughWindow *)window;
++ (BOOL)isSystemOverlaySuppressed;
++ (void)setSystemOverlaySuppressed:(BOOL)suppressed;
 + (BOOL)isWindowed:(NSString *)bundleID;
 + (void)addWindowedId:(NSString *)bundleID;
 + (void)removeWindowedId:(NSString *)bundleID;
