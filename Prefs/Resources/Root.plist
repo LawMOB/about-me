@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>A thin line on the screen edge. Swipe it inwards (away from the screen edge) to open the panel, then tap an app to open it in a window.</string>
+			<string>Swipe the line inward to open or restore an app. The line follows the screen edge in portrait and landscape.</string>
 			<key>label</key>
 			<string>Edge sidebar</string>
 		</dict>
@@ -243,6 +243,8 @@
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>Windows</string>
+			<key>footerText</key>
+			<string>Tap the rectangle in a window’s title bar to rotate supported apps. YouTube switches to landscape automatically for fullscreen videos.</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>
