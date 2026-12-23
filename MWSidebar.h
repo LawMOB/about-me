@@ -18,6 +18,7 @@ extern void MWOpenAppInWindow(NSString *bundleID);
 - (void)reloadFromPrefs;      // enabled / side / position changed in Settings
 - (void)raise;                // keep above windows and dock
 - (void)hostBoundsDidChange;
+- (void)systemOverlayVisibilityDidChange;
 - (CGPoint)handleCenter;      // middle of the edge line (host coordinates): windows open from / minimize into it
 - (CGSize)handleSize;
 - (void)pulseHandle;          // small bump of the edge line (a window was minimized into the sidebar)
