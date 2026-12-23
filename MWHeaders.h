@@ -19,6 +19,10 @@ NS_INLINE void MW_SetIvarBool(id obj, const char *name, BOOL val) {
 @interface FBScene : NSObject
 @property (nonatomic, readonly) NSString *identifier;
 - (id)mutableSettings;
+- (id)clientSettings;
+- (id)uiClientSettings;
+- (void)addObserver:(id)observer;
+- (void)removeObserver:(id)observer;
 - (id)settings;
 - (id)layerManager;
 - (void)updateSettings:(id)settings withTransitionContext:(id)ctx completion:(id)completion;
@@ -84,6 +88,7 @@ enum {
 @interface SBApplication : NSObject
 @property (nonatomic, readonly) NSString *bundleIdentifier;
 @property (nonatomic, readonly) NSString *displayName;
+@property (nonatomic, readonly) NSURL *bundleURL;
 - (BOOL)isMedusaCapable;
 - (id)processState;
 @end
