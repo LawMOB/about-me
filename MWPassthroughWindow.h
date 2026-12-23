@@ -17,6 +17,8 @@
 + (void)notifyUpdateLayers;
 
 + (UIView *)hostView;
++ (UIInterfaceOrientation)hostOrientation;
++ (UIEdgeInsets)hostSafeAreaInsets;
 + (MWWindowView *)windowViewForBundleID:(NSString *)bundleID;
 + (MWWindowView *)windowViewForScene:(id)scene;
 + (void)notifyHostBoundsChanged;
