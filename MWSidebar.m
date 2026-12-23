@@ -4,32 +4,12 @@
 #import "MWPassthroughWindow.h"
 #import "MWWindowView.h"
 #import <QuartzCore/QuartzCore.h>
-
-// Invisible touch areas (edge zone + backdrop). A fully transparent view is not routed to us while an app is in
-// front, so it has to count as "opaque" for hit testing without drawing anything:
-//  1. preferred: CALayer's hitTestsAsOpaque flag, the view stays 100 % clear (alpha 0);
-//  2. fallback (flag missing on this iOS): an alpha of MW_TOUCH_ALPHA, below 1/255 so nothing is drawn.
-// Set MW_HIT_TEST_OPAQUE to 0 to always use the fallback (if the edge swipe stops working with the flag).
-#define MW_HIT_TEST_OPAQUE 1
-#define MW_TOUCH_ALPHA 0.004
-
-static void MWMakeTouchable(UIView *v) {
-    v.backgroundColor = [UIColor clearColor];
-#if MW_HIT_TEST_OPAQUE
-    if ([v.layer respondsToSelector:NSSelectorFromString(@"setHitTestsAsOpaque:")]) {
-        @try {
-            [v.layer setValue:@YES forKey:@"hitTestsAsOpaque"];
-            return;
-        } @catch (NSException *e) {}
-    }
-#endif
-    v.backgroundColor = [UIColor colorWithWhite:0 alpha:MW_TOUCH_ALPHA];
-}
+#import "MWTouch.h"
 
 #define MWS_LOG(fmt, ...) NSLog(@"[MiniStage][Sidebar] " fmt, ##__VA_ARGS__)
 
-// Touch area on the screen edge (bigger than the visible line so it is easy to grab; not scaled)
-// The touch zone hugs the visible line (small padding only) - swiping next to the line does nothing
+// Base strip inside the safe area. In landscape the touch window also reaches
+// out to the physical edge, but only at the height of this strip.
 #define MW_ZONE_W        28.0
 #define MW_ZONE_H        (MW_HANDLE_H + 30.0)
 
@@ -56,6 +36,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 // The touch zone rotates with the host so both raw touches and the edge pan
 // measure inward travel and release velocity along the same local axis.
 @interface MWSidebarZone : UIView
+@property (nonatomic) BOOL tracking;
 @property (nonatomic, assign) BOOL inwardIsPositive;     // YES when the sidebar is on the left edge
 @property (nonatomic, copy) void (^onBegin)(void);
 @property (nonatomic, copy) void (^onDrag)(CGFloat inward, BOOL ended, CGFloat velocity);
@@ -73,13 +54,14 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     UITouch *t = [touches anyObject];
+    _tracking = YES;
     _start = [t locationInView:self];
     _last = 0; _velocity = 0; _maxInward = 0; _active = NO;
     _lastT = t.timestamp;
     if (self.onBegin) self.onBegin();
 }
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *t = [touches anyObject];
+- (void)mw_trackTouch:(UITouch *)t {
+    if (!_tracking) return;
     CGFloat inward = [self mw_inward:t];
     NSTimeInterval dt = t.timestamp - _lastT;
     if (dt > 0.001) {
@@ -92,14 +74,24 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     if (!_active && inward > 3.0) _active = YES;
     if (_active && self.onDrag) self.onDrag(MAX(0, inward), NO, _velocity);
 }
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self mw_trackTouch:touches.anyObject];
+}
 - (void)mw_finish {
+    if (!_tracking) return;
+    _tracking = NO;
     if (!_active && _maxInward > 2.0) { _active = YES; if (self.onDrag) self.onDrag(MAX(0, _last), NO, _velocity); }
     if (_active) {
         _active = NO;
         if (self.onDrag) self.onDrag(MAX(0, _last), YES, _velocity);
     }
 }
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self mw_finish]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    // A short flick can finish between move events, especially at a screen edge.
+    UITouch *touch = touches.anyObject;
+    if (touch && [self mw_inward:touch] != _last) [self mw_trackTouch:touch];
+    [self mw_finish];
+}
 // The system can cancel touches that start right on the screen edge: keep a drag that already started.
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self mw_finish]; }
 @end
@@ -141,6 +133,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     MWSidebarZoneWindow *_zoneWindow;  // tiny window that owns the edge zone
     UIVisualEffectView *_panel;
     UIScrollView *_scroll;
+    UIInterfaceOrientation _zoneOrientation;
     BOOL _opened;
     BOOL _dragging;                    // panel is being pulled out by a finger (not committed yet)
     BOOL _panDriving;                  // the edge pan recognizer drives the drag (only if the raw zone touches did not)
@@ -262,7 +255,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     }
     _zone.frame = content.bounds;
     [content addSubview:_zone];
-    _zoneWindow.hidden = NO;
+    _zoneWindow.hidden = ![MWPrefs sidebarEnabled] || _opened || [MWPassthroughWindow isSystemOverlaySuppressed];
 }
 
 - (void)raise {
@@ -276,14 +269,35 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     [self setNeedsLayout];
 }
 
+// A rotation or system overlay can interrupt a swipe without delivering its
+// last touch. Disarm both sources before the old touch coordinates go stale.
+- (void)mw_cancelPull {
+    if (!_zone.tracking && !_panDriving && !_zoneDriving && !_dragging) return;
+    _zone.tracking = NO;
+    _panDriving = _zoneDriving = NO;
+    _edgePan.enabled = NO;
+    _edgePan.enabled = YES;
+    if (!_dragging) return;
+    _dragging = _morphing = NO;
+    _panel.hidden = YES;
+    _handle.alpha = 1;
+}
+
+- (void)systemOverlayVisibilityDidChange {
+    BOOL suppressed = [MWPassthroughWindow isSystemOverlaySuppressed];
+    if (suppressed) [self mw_cancelPull];
+    _zoneWindow.hidden = suppressed || ![MWPrefs sidebarEnabled] || _opened;
+}
+
 - (void)prefsChanged {
     [self reloadFromPrefs];
 }
 
 - (void)reloadFromPrefs {
     BOOL enabled = [MWPrefs sidebarEnabled];
+    if (!enabled) [self mw_cancelPull];
     self.hidden = !enabled;
-    _zoneWindow.hidden = !enabled || _opened;
+    _zoneWindow.hidden = !enabled || _opened || [MWPassthroughWindow isSystemOverlaySuppressed];
     if (!enabled) [self closeAnimated:NO];
     else if (_opened) [self mw_rebuildItems];
     [self setNeedsLayout];
@@ -326,16 +340,28 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _backdrop.frame = self.bounds;
     CGRect zf = [self mw_zoneFrame];
     BOOL left = [self mw_onLeft];
-    _zone.inwardIsPositive = left;
     if (_zoneWindow && self.window && !CGRectIsEmpty(zf)) {
-        // UIKit positions windows in scene coordinates. Keep the hit window as
-        // small as the handle's touch zone and rotate its content like the host.
+        // Keep the line and panel clear of the notch. Only the hit window spans
+        // the gap to the edge, so a swipe starting outside the line reaches us.
+        CGRect hit = zf;
+        CGFloat width = self.bounds.size.width;
+        if (width > self.bounds.size.height) {
+            CGFloat reach = left ? CGRectGetMaxX(zf) : width - CGRectGetMinX(zf);
+            hit.size.width = MIN(width, MAX(36.0, reach));
+            hit.origin.x = left ? 0 : width - hit.size.width;
+        }
         id<UICoordinateSpace> space = self.window.windowScene.coordinateSpace ?: self.window.screen.coordinateSpace;
-        CGRect screenRect = [self convertRect:zf toCoordinateSpace:space];
+        CGRect screenRect = [self convertRect:hit toCoordinateSpace:space];
+        CGAffineTransform rotation = self.superview.transform;
+        UIInterfaceOrientation orientation = [MWPassthroughWindow hostOrientation];
+        if (_zoneOrientation != orientation || _zone.inwardIsPositive != left ||
+            !CGSizeEqualToSize(_zone.bounds.size, hit.size) ||
+            !CGAffineTransformEqualToTransform(_zone.transform, rotation)) [self mw_cancelPull];
+        _zoneOrientation = orientation;
+        _zone.inwardIsPositive = left;
         if (!CGRectEqualToRect(_zoneWindow.frame, screenRect)) _zoneWindow.frame = screenRect;
         [_zoneWindow layoutIfNeeded];
-        CGAffineTransform rotation = self.superview.transform;
-        _zone.bounds = (CGRect){ CGPointZero, zf.size };
+        _zone.bounds = (CGRect){ CGPointZero, hit.size };
         _zone.center = CGPointMake(CGRectGetMidX(_zone.superview.bounds), CGRectGetMidY(_zone.superview.bounds));
         _zone.transform = rotation;
 
@@ -347,7 +373,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
             : (outward.y < 0 ? UIRectEdgeTop : UIRectEdgeBottom);
         if (_edgePan.edges != edge) _edgePan.edges = edge;
 
-        CGRect handle = [self mw_handleRectInZone:zf];
+        CGRect handle = CGRectOffset([self mw_handleRectInZone:zf], zf.origin.x - hit.origin.x, 0);
         // A pulse may still be scaling the handle; frame is undefined under a transform.
         _handle.bounds = (CGRect){ CGPointZero, handle.size };
         _handle.center = CGPointMake(CGRectGetMidX(handle), CGRectGetMidY(handle));
@@ -566,7 +592,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 
 - (BOOL)mw_beginDrag {
-    if (_opened || _dragging || _morphing || self.hidden) return NO;
+    if (_opened || _dragging || self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed]) return NO;
     if (CACurrentMediaTime() - _preparedAt > 3.0) [self mw_rebuildItems];
     _preparedAt = 0;
     if (_panelHeight < 1) return NO;                        // nothing to show
@@ -575,10 +601,14 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     MWS_LOG(@"drag begin");
     _backdrop.hidden = YES;
     _panel.hidden = NO;
+    // A second swipe can interrupt the previous snap-back immediately.
     [_panel.layer removeAllAnimations];
+    [_scroll.layer removeAllAnimations];
+    [_handle.layer removeAllAnimations];
     _panel.transform = CGAffineTransformIdentity;
     [self raise];
     [self layoutIfNeeded];
+    if (!_dragging) return NO;
     [self mw_applyPull:0];
     return YES;
 }
@@ -592,7 +622,9 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     if (!_dragging) return;
     CGFloat T = [self mw_travel];
     CGFloat pull = [self mw_pullForFingerDistance:inward];
-    BOOL open = (pull / T >= 0.3) || velocity > 350.0;
+    BOOL landscape = self.bounds.size.width > self.bounds.size.height;
+    BOOL open = landscape ? (pull >= T * 0.20 || (pull >= 6.0 && velocity > 260.0))
+                          : (pull >= T * 0.30 || velocity > 350.0);
     CGFloat remaining = MAX(40.0, fabs(T - pull));
     CGFloat springV = MAX(0.0, MIN(10.0, velocity / remaining));    // keep the speed of the finger
     CGRect F = [self mw_openPanelFrame];
@@ -613,8 +645,10 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
             self->_panel.layer.cornerRadius = MWPS(24.0);
             self->_scroll.frame = CGRectMake(0, 0, F.size.width, F.size.height);
         } completion:^(BOOL finished) {
+            if (!self->_opened) return;
             self->_morphing = NO;
-            if (self->_opened) { self->_panel.frame = [self mw_openPanelFrame]; self->_scroll.frame = self->_panel.bounds; }
+            self->_panel.frame = [self mw_openPanelFrame];
+            self->_scroll.frame = self->_panel.bounds;
         }];
         [items enumerateObjectsUsingBlock:^(UIView *v, NSUInteger i, BOOL *stop) {
             [UIView animateWithDuration:0.45 delay:0.015 * MIN(i, 10) usingSpringWithDamping:0.72 initialSpringVelocity:0.5
@@ -655,7 +689,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     if (!_opened) return;
     _opened = NO;
     MWS_LOG(@"close");
-    _zoneWindow.hidden = ![MWPrefs sidebarEnabled];
+    _zoneWindow.hidden = ![MWPrefs sidebarEnabled] || [MWPassthroughWindow isSystemOverlaySuppressed];
     _morphing = YES;
     _handle.alpha = 0;
 
