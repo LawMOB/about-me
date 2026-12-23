@@ -1,6 +1,6 @@
 Package: com.ministage.tweak
 Name: MiniStage
-Version: 1.0.1
+Version: 1.1.1
 Architecture: iphoneos-arm
 Description: Windowed multitasking for iOS 15-18 and 26 with macOS-style windows and an edge sidebar.
 Maintainer: MiniStage
