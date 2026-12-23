@@ -2,6 +2,7 @@
 #import "MWSceneHelper.h"
 #import "MWSceneGeometry.h"
 #import "MWWindowLayout.h"
+#import "MWTouch.h"
 #import "MWYouTube.h"
 #import <notify.h>
 #import "MWBackgrounderManager.h"
@@ -64,10 +65,10 @@ static CGFloat MWCornerRadiusValue(void) {
 #define MW_WINDOW_SIDE_MARGIN 50.0
 #define MW_CURTAIN_MAX 3.5
 
-// ---- Resize handles (invisible, touch friendly) ---------------------------------------------
-#define MW_EDGE_OUT         12.0     // grab area outside the window
-#define MW_EDGE_IN          4.0      // grab area inside the window
-#define MW_CORNER_HANDLE    24.0   // reaches only 12pt into the window so app tab bars stay tappable
+// Reserve extra space outside the window for a finger starting off the edge.
+#define MW_EDGE_OUT         16.0
+#define MW_EDGE_IN           6.0
+#define MW_CORNER_HANDLE    44.0
 
 typedef NS_OPTIONS(NSUInteger, MWEdge) {
     MWEdgeNone   = 0,
@@ -80,9 +81,60 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 #pragma mark - Small helper views
 
 @interface MWResizeHandle : UIView
-@property (nonatomic) MWEdge edges;
+@property (nonatomic, readonly) MWEdge edges;
+- (instancetype)initWithEdges:(MWEdge)edges;
+- (void)updateGrip;
 @end
+
 @implementation MWResizeHandle
++ (Class)layerClass { return CAShapeLayer.class; }
+
+- (instancetype)initWithEdges:(MWEdge)edges {
+    self = [super initWithFrame:CGRectZero];
+    if (!self) return nil;
+    _edges = edges;
+    MWMakeTouchable(self);
+    if ((edges & (MWEdgeLeft | MWEdgeRight)) && (edges & (MWEdgeTop | MWEdgeBottom))) {
+        CAShapeLayer *line = (CAShapeLayer *)self.layer;
+        line.fillColor = NULL;
+        line.strokeColor = UIColor.whiteColor.CGColor;
+        line.lineWidth = 3.0;
+        line.lineCap = kCALineCapRound;
+        line.shadowColor = UIColor.blackColor.CGColor;
+        line.shadowOpacity = 0.48;
+        line.shadowRadius = 1.5;
+        line.shadowOffset = CGSizeMake(0, 0.5);
+        [self updateGrip];
+    }
+    return self;
+}
+
+- (void)updateGrip {
+    CAShapeLayer *line = (CAShapeLayer *)self.layer;
+    if (!line.strokeColor) return;
+    // Draw the upper left grip once per radius change and mirror it for the other corners.
+    CGFloat inset = MW_EDGE_OUT + 3.5, tip = MW_CORNER_HANDLE - 2.0;
+    CGFloat radius = MIN(tip - inset, MAX(9.0, MW_CORNER_RADIUS - 3.5));
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(tip, inset)];
+    [path addLineToPoint:CGPointMake(inset + radius, inset)];
+    [path addArcWithCenter:CGPointMake(inset + radius, inset + radius) radius:radius
+                startAngle:-M_PI_2 endAngle:-M_PI clockwise:NO];
+    [path addLineToPoint:CGPointMake(inset, tip)];
+    BOOL right = (_edges & MWEdgeRight) != 0, bottom = (_edges & MWEdgeBottom) != 0;
+    [path applyTransform:CGAffineTransformMake(right ? -1 : 1, 0, 0, bottom ? -1 : 1,
+                                              right ? MW_CORNER_HANDLE : 0, bottom ? MW_CORNER_HANDLE : 0)];
+    line.path = path.CGPath;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (![super pointInside:point withEvent:event]) return NO;
+    if (!((CAShapeLayer *)self.layer).strokeColor) return YES;
+    // Keep the inside of the bend available to title buttons and app controls.
+    CGFloat x = (_edges & MWEdgeRight ? CGRectGetMaxX(self.bounds) - point.x : point.x) - MW_EDGE_OUT;
+    CGFloat y = (_edges & MWEdgeBottom ? CGRectGetMaxY(self.bounds) - point.y : point.y) - MW_EDGE_OUT;
+    return x <= 14.0 || y <= (_edges & MWEdgeTop ? 9.0 : 14.0);
+}
 @end
 
 // Traffic light with an enlarged touch area (the dot itself stays small like macOS).
@@ -124,7 +176,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) BOOL isYouTube;
 
 @property (nonatomic, strong) UIView *scaleView;   // plain wrapper that carries the scale transform (PullOver style)
-@property (nonatomic) BOOL liveResizing;
+@property (nonatomic, weak) UIPanGestureRecognizer *activeResize;
 
 @property (nonatomic) CGRect normalFrame;  // preferred, before host constraints or maximization
 @property (nonatomic) CGRect portraitFrame;
@@ -145,6 +197,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) CGRect videoReturnFrame;
 @property (nonatomic) UIInterfaceOrientation videoReturnOrientation;
 @property (nonatomic) int enterToken;
+@property (nonatomic) int enterLeftToken;
+@property (nonatomic) int enterRightToken;
 @property (nonatomic) int exitToken;
 
 @property (nonatomic) NSUInteger sceneToken;
@@ -160,6 +214,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic, strong) UIView *keyboardHostView;
 
 - (void)mw_teardown;
+- (void)mw_listenForVideoFullscreen;
+- (void)mw_videoFullscreenChanged:(BOOL)fullscreen;
+- (void)mw_videoFullscreenChanged:(BOOL)fullscreen orientation:(UIInterfaceOrientation)orientation;
 @end
 
 @implementation MWWindowView
@@ -174,6 +231,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.clipsToBounds = NO;                       // shadow + resize handles live outside the bounds
     self.isOpen = YES;
     _enterToken = _exitToken = -1;
+    _enterLeftToken = _enterRightToken = -1;
 
     // Shadow
     self.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -275,9 +333,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         MWEdgeLeft | MWEdgeBottom, MWEdgeRight | MWEdgeBottom
     };
     for (int i = 0; i < 8; i++) {
-        MWResizeHandle *h = [[MWResizeHandle alloc] init];
-        h.edges = masks[i];
-        h.backgroundColor = [UIColor clearColor];
+        MWResizeHandle *h = [[MWResizeHandle alloc] initWithEdges:masks[i]];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(resizePanAction:)];
         pan.maximumNumberOfTouches = 1;
         [h addGestureRecognizer:pan];
@@ -393,7 +449,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         // Persist scaling independently of the orientation the window closed in.
         width = MIN(saved.size.width, saved.size.height - MW_TITLEBAR_H);
     }
-    width = MAX(width, MW_MIN_WINDOW_W);
+    // A saved landscape window's short side can be smaller than the title bar's
+    // minimum width. MWFitFrame applies that limit after choosing the orientation.
+    width = MAX(width, MW_MIN_WINDOW_H - MW_TITLEBAR_H);
     CGFloat height = round(width * screen.height / MAX(screen.width, 1));
     BOOL landscape = UIInterfaceOrientationIsLandscape(self.requestedOrientation ?: self.layoutOrientation);
     CGSize size = MWVisualSize(CGSizeMake(width, height), landscape);
@@ -463,9 +521,12 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)mw_applyWindowGeometryAnimated:(BOOL)animated {
     if (!self.superview || self.isMinimized || self.closing) return;
+    // The gesture's original anchor no longer applies after rotation or maximization.
+    self.activeResize = nil;
     BOOL rotating = self.requestedOrientation && self.requestedOrientation != self.layoutOrientation;
     [self mw_syncSceneGeometry];
-    CGRect frame = self.isFullscreen ? self.superview.bounds : MWFitFrame(self.normalFrame, [self mw_safeBounds]);
+    CGRect safeBounds = [self mw_safeBounds];
+    CGRect frame = self.isFullscreen ? safeBounds : MWFitFrame(self.normalFrame, safeBounds);
     void (^changes)(void) = ^{
         self.frame = frame;
         self.chromeView.layer.cornerRadius = self.isFullscreen ? 0 : MW_CORNER_RADIUS;
@@ -535,23 +596,38 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     if (notify_register_dispatch(MW_YOUTUBE_ENTER, &_enterToken, dispatch_get_main_queue(), ^(int token) {
         [weakSelf mw_videoFullscreenChanged:YES];
     }) != NOTIFY_STATUS_OK) _enterToken = -1;
+    if (notify_register_dispatch(MW_YOUTUBE_ENTER_LEFT, &_enterLeftToken, dispatch_get_main_queue(), ^(int token) {
+        [weakSelf mw_videoFullscreenChanged:YES orientation:UIInterfaceOrientationLandscapeLeft];
+    }) != NOTIFY_STATUS_OK) _enterLeftToken = -1;
+    if (notify_register_dispatch(MW_YOUTUBE_ENTER_RIGHT, &_enterRightToken, dispatch_get_main_queue(), ^(int token) {
+        [weakSelf mw_videoFullscreenChanged:YES orientation:UIInterfaceOrientationLandscapeRight];
+    }) != NOTIFY_STATUS_OK) _enterRightToken = -1;
     if (notify_register_dispatch(MW_YOUTUBE_EXIT, &_exitToken, dispatch_get_main_queue(), ^(int token) {
         [weakSelf mw_videoFullscreenChanged:NO];
     }) != NOTIFY_STATUS_OK) _exitToken = -1;
     // Don't enter a mode we can't leave if registration partially failed.
-    if (_enterToken < 0 || _exitToken < 0) {
+    if (_enterToken < 0 || _enterLeftToken < 0 || _enterRightToken < 0 || _exitToken < 0) {
         [self mw_stopObserving];
         NSLog(@"[MiniStage] Could not subscribe to YouTube fullscreen events");
     }
 }
 
 - (void)mw_videoFullscreenChanged:(BOOL)fullscreen {
-    if (self.closing || self.videoFullscreen == fullscreen || _enterToken < 0 || _exitToken < 0) return;
+    [self mw_videoFullscreenChanged:fullscreen orientation:UIInterfaceOrientationUnknown];
+}
+
+- (void)mw_videoFullscreenChanged:(BOOL)fullscreen orientation:(UIInterfaceOrientation)orientation {
+    if (self.closing || _enterToken < 0 || _enterLeftToken < 0 || _enterRightToken < 0 || _exitToken < 0) return;
+    if (!fullscreen && !self.videoFullscreen) return;
     if (fullscreen) {
-        self.videoReturnFrame = self.normalFrame;
-        self.videoReturnOrientation = self.requestedOrientation;
-        self.requestedOrientation = [self mw_landscapeOrientation];
-        self.normalFrame = MWOrientedFrame(self.normalFrame, true);
+        if (!self.videoFullscreen) {
+            self.videoReturnFrame = self.normalFrame;
+            self.videoReturnOrientation = self.requestedOrientation;
+        }
+        UIInterfaceOrientation target = UIInterfaceOrientationIsLandscape(orientation) ? orientation : [self mw_landscapeOrientation];
+        if (self.videoFullscreen && self.requestedOrientation == target) return;
+        self.requestedOrientation = target;
+        self.normalFrame = MWOrientedFrame(self.videoReturnFrame, true);
     } else {
         self.normalFrame = self.videoReturnFrame;
         self.requestedOrientation = self.videoReturnOrientation;
@@ -564,8 +640,11 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)mw_stopObserving {
     if (_enterToken >= 0) notify_cancel(_enterToken);
+    if (_enterLeftToken >= 0) notify_cancel(_enterLeftToken);
+    if (_enterRightToken >= 0) notify_cancel(_enterRightToken);
     if (_exitToken >= 0) notify_cancel(_exitToken);
     _enterToken = _exitToken = -1;
+    _enterLeftToken = _enterRightToken = -1;
     if (_observingScene) {
         _observingScene = NO;
         @try {
@@ -599,16 +678,10 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.chromeView.frame = b;
 
     CGFloat titleH = MIN(MW_TITLEBAR_H, h);
-    CGFloat titleY = self.isFullscreen ? [MWPassthroughWindow hostSafeAreaInsets].top : 0;
-    self.titleBar.frame = CGRectMake(0, titleY, w, titleH);
+    self.titleBar.frame = CGRectMake(0, 0, w, titleH);
     self.titleBlur.frame = self.titleBar.bounds;
     self.titleSeparator.frame = CGRectMake(0, titleH - px, w, px);
-    // In full screen the title bar floats above the app.
-    if (self.isFullscreen) {
-        self.mainView.frame = b;
-    } else {
-        self.mainView.frame = CGRectMake(0, titleH, w, MAX(0, h - titleH));
-    }
+    self.mainView.frame = CGRectMake(0, titleH, w, MAX(0, h - titleH));
 
     self.curtain.frame = self.mainView.bounds;
     UIView *cIcon = [self.curtain viewWithTag:77];
@@ -628,17 +701,16 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     CGFloat w = self.bounds.size.width;
     CGFloat y = floor((MW_TITLEBAR_H - MW_LIGHT_D) / 2.0);
 
-    UIEdgeInsets insets = self.isFullscreen ? [MWPassthroughWindow hostSafeAreaInsets] : UIEdgeInsetsZero;
-    CGFloat left = insets.left + MW_LIGHT_LEFT;
+    CGFloat left = MW_LIGHT_LEFT;
     self.closeButton.frame = CGRectMake(left, y, MW_LIGHT_D, MW_LIGHT_D);
     self.minButton.frame   = CGRectMake(left + (MW_LIGHT_D + MW_LIGHT_GAP), y, MW_LIGHT_D, MW_LIGHT_D);
     self.maxButton.frame   = CGRectMake(left + 2 * (MW_LIGHT_D + MW_LIGHT_GAP), y, MW_LIGHT_D, MW_LIGHT_D);
-    CGFloat rotateRight = w - insets.right - 8;
+    CGFloat rotateRight = w - 8;
     CGFloat rotateWidth = MIN(44, MAX(0, rotateRight - CGRectGetMaxX(self.maxButton.frame) - 6));
     self.rotateButton.frame = CGRectMake(rotateRight - rotateWidth, 0, rotateWidth, MW_TITLEBAR_H);
 
     CGFloat leftEdge = CGRectGetMaxX(self.maxButton.frame) + 14.0;
-    CGFloat rightEdge = self.rotateButton.hidden ? w - insets.right - 14.0 : CGRectGetMinX(self.rotateButton.frame) - 4;
+    CGFloat rightEdge = self.rotateButton.hidden ? w - 14.0 : CGRectGetMinX(self.rotateButton.frame) - 4;
     CGFloat avail = rightEdge - leftEdge;
 
     CGFloat iconY = floor((MW_TITLEBAR_H - MW_ICON_SIZE) / 2.0);
@@ -796,7 +868,8 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
         kbWindow.frame = [UIScreen mainScreen].bounds;
         kbWindow.backgroundColor = [UIColor clearColor];
         kbWindow.windowLevel = UIWindowLevelAlert + 1000;
-        kbWindow.hidden = NO;
+        [MWPassthroughWindow setKeyboardWindow:kbWindow];
+        kbWindow.hidden = [MWPassthroughWindow isSystemOverlaySuppressed];
     }
     return kbWindow;
 }
@@ -990,17 +1063,12 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     CGFloat th = MW_TITLEBAR_H;
     CGFloat A = [self mw_contentAspect];
 
-    CGFloat dw = start.size.width, dh = start.size.height;
-    if (edges & MWEdgeLeft)   dw -= t.x;
-    if (edges & MWEdgeRight)  dw += t.x;
-    if (edges & MWEdgeTop)    dh -= t.y;
-    if (edges & MWEdgeBottom) dh += t.y;
-
     BOOL horiz = (edges & (MWEdgeLeft | MWEdgeRight)) != 0;
-    BOOL vert  = (edges & (MWEdgeTop | MWEdgeBottom)) != 0;
-    CGFloat wFromW = dw;
-    CGFloat wFromH = (dh - th) * A;
-    CGFloat newW = (horiz && vert) ? (wFromW + wFromH) / 2.0 : (horiz ? wFromW : wFromH);
+    BOOL vert = (edges & (MWEdgeTop | MWEdgeBottom)) != 0;
+    CGFloat dx = (edges & MWEdgeLeft) ? -t.x : t.x;
+    CGFloat dy = (edges & MWEdgeTop) ? -t.y : t.y;
+    CGFloat delta = (horiz && vert) ? MWCornerWidthDelta(dx, dy, A) : (horiz ? dx : dy * A);
+    CGFloat newW = start.size.width + delta;
 
     CGFloat minW = MAX(MW_MIN_WINDOW_W, (MW_MIN_WINDOW_H - th) * A);
     CGFloat availW = (edges & MWEdgeLeft) ? CGRectGetMaxX(start) - CGRectGetMinX(hb)
@@ -1009,6 +1077,9 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
                                          : CGRectGetMaxY(hb) - CGRectGetMinY(start);
     CGFloat maxW = MAX(minW, MIN(availW, (availH - th) * A));
     newW = round(MAX(minW, MIN(newW, maxW)));
+    // Rounding width up on a tall window can send the opposite corner past
+    // the safe area by a point. Keep the last whole width that still fits.
+    if (th + round(newW / A) > availH) newW = MAX(round(minW), floor(maxW));
     CGFloat newH = th + round(newW / A);
 
     CGFloat left = (edges & MWEdgeLeft) ? CGRectGetMaxX(start) - newW : CGRectGetMinX(start);
@@ -1017,34 +1088,30 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 }
 
 - (void)resizePanAction:(UIPanGestureRecognizer *)gesture {
-    if (self.isFullscreen || self.closing || !self.superview) return;
-    MWResizeHandle *handle = (MWResizeHandle *)gesture.view;
-
-    switch (gesture.state) {
-        case UIGestureRecognizerStateBegan:
-            self.resizeStartFrame = self.frame;
-            self.liveResizing = YES;
-            [self mw_bringToFront];
-            break;
-
-        case UIGestureRecognizerStateChanged: {
-            CGPoint t = [gesture translationInView:self.superview];
-            // Scales the window (screen shape is kept), see mw_frameByResizing:.
-            self.frame = [self mw_frameByResizing:self.resizeStartFrame edges:handle.edges translation:t];
-            break;
-        }
-
-        case UIGestureRecognizerStateEnded:
-        case UIGestureRecognizerStateCancelled:
-        case UIGestureRecognizerStateFailed:
-            if (self.liveResizing) {
-                self.liveResizing = NO;
-                [self layoutIfNeeded];
-                [self mw_saveFrame];
-            }
-            break;
-
-        default: break;
+    UIGestureRecognizerState state = gesture.state;
+    if (state == UIGestureRecognizerStateBegan) {
+        if (self.activeResize || self.isFullscreen || self.isMinimized || self.closing || !self.superview) return;
+        self.resizeStartFrame = self.frame;
+        self.activeResize = gesture;
+        [self mw_bringToFront];
+    }
+    if (self.activeResize != gesture) return;
+    if (self.closing || !self.superview) {
+        self.activeResize = nil;
+        return;
+    }
+    // A short pull may have no Changed event between recognition and release.
+    if (state == UIGestureRecognizerStateBegan || state == UIGestureRecognizerStateChanged ||
+        state == UIGestureRecognizerStateEnded) {
+        MWResizeHandle *handle = (MWResizeHandle *)gesture.view;
+        CGPoint t = [gesture translationInView:self.superview];
+        self.frame = [self mw_frameByResizing:self.resizeStartFrame edges:handle.edges translation:t];
+    }
+    if (state == UIGestureRecognizerStateEnded || state == UIGestureRecognizerStateCancelled ||
+        state == UIGestureRecognizerStateFailed) {
+        self.activeResize = nil;
+        [self layoutIfNeeded];
+        [self mw_saveFrame];
     }
 }
 
@@ -1060,6 +1127,7 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 
 - (void)mw_cornerPrefChanged {
     MWRadiusCache = -1;
+    for (MWResizeHandle *handle in self.handles) [handle updateGrip];
     if (self.isFullscreen) return;
     self.chromeView.layer.cornerRadius = MW_CORNER_RADIUS;
     [self setNeedsLayout];      // shadow path follows the radius
@@ -1189,6 +1257,7 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
 - (void)minimizeAnimated:(BOOL)animated {
     if (self.isMinimized || self.closing || !self.superview) return;
 
+    self.activeResize = nil;
     self.isMinimized = YES;
     self.isOpen = NO;
     [self mw_setAppPaused:YES];
