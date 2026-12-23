@@ -6,11 +6,74 @@
 #import "MWThemeManager.h"
 #import "MWSidebar.h"
 #import "MWPrefs.h"
+#import <notify.h>
+#import <objc/message.h>
 
 #define MW_LOG(fmt, ...) NSLog(@"[MiniStage] " fmt, ##__VA_ARGS__)
 
 // A single main-queue timer per launch, shared by sidebar, shortcut and switcher.
 static NSMutableDictionary<NSString *, dispatch_source_t> *mw_pendingLaunches;
+static int mw_lockStateToken = -1;
+static NSUInteger mw_overlayRefreshToken = 0;
+static BOOL mw_overlayRefreshPending = NO;
+
+static BOOL mw_controllerVisible(NSString *className) {
+    Class cls = NSClassFromString(className);
+    SEL sharedSelector = @selector(sharedInstance);
+    if (!cls || ![cls respondsToSelector:sharedSelector]) return NO;
+    id controller = ((id (*)(id, SEL))objc_msgSend)(cls, sharedSelector);
+    SEL visibleSelector = @selector(isVisible);
+    if (!controller || ![controller respondsToSelector:visibleSelector]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(controller, visibleSelector);
+}
+
+static BOOL mw_screenLocked(void) {
+    Class cls = NSClassFromString(@"SBLockScreenManager");
+    SEL sharedSelector = @selector(sharedInstance);
+    if (!cls || ![cls respondsToSelector:sharedSelector]) return NO;
+    id manager = ((id (*)(id, SEL))objc_msgSend)(cls, sharedSelector);
+    SEL lockedSelector = @selector(isUILocked);
+    if (!manager || ![manager respondsToSelector:lockedSelector]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSelector);
+}
+
+static void mw_updateSystemOverlayVisibility(void) {
+    BOOL visible = mw_screenLocked() ||
+                   mw_controllerVisible(@"SBControlCenterController") ||
+                   mw_controllerVisible(@"SBNotificationCenterController");
+    [MWPassthroughWindow setSystemOverlaySuppressed:visible];
+}
+
+static void mw_scheduleSystemOverlayRefresh(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ mw_scheduleSystemOverlayRefresh(); });
+        return;
+    }
+    NSUInteger token = ++mw_overlayRefreshToken;
+    if (mw_overlayRefreshPending) return;
+    mw_overlayRefreshPending = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        mw_overlayRefreshPending = NO;
+        if (token != mw_overlayRefreshToken) {
+            mw_scheduleSystemOverlayRefresh();
+            return;
+        }
+        mw_updateSystemOverlayVisibility();
+    });
+}
+
+static void mw_startSystemOverlayMonitoring(void) {
+    if (mw_lockStateToken < 0) {
+        notify_register_dispatch("com.apple.springboard.lockstate", &mw_lockStateToken,
+                                 dispatch_get_main_queue(), ^(int token) {
+            mw_scheduleSystemOverlayRefresh();
+        });
+    }
+    // Read the current state synchronously at SpringBoard startup so an already
+    // locked device never briefly exposes MiniStage while the debounce is pending.
+    mw_updateSystemOverlayVisibility();
+    mw_scheduleSystemOverlayRefresh();
+}
 
 static void mw_recordMRU(NSString *bundleID);
 
@@ -301,6 +364,33 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
     [MWPrefs start];
     [[MWSidebar sharedSidebar] attachIfNeeded];
+    mw_startSystemOverlayMonitoring();
+}
+%end
+
+// Keep MiniStage windows out of system surfaces and restore them after transition.
+// Query the controller's final visibility after its animation has started.
+%hook SBControlCenterController
+- (void)presentAnimated:(BOOL)animated completion:(id)completion {
+    %orig;
+    mw_scheduleSystemOverlayRefresh();
+}
+
+- (void)dismissAnimated:(BOOL)animated completion:(id)completion {
+    %orig;
+    mw_scheduleSystemOverlayRefresh();
+}
+%end
+
+%hook SBNotificationCenterController
+- (void)presentAnimated:(BOOL)animated completion:(id)completion {
+    %orig;
+    mw_scheduleSystemOverlayRefresh();
+}
+
+- (void)dismissAnimated:(BOOL)animated completion:(id)completion {
+    %orig;
+    mw_scheduleSystemOverlayRefresh();
 }
 %end
 
