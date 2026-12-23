@@ -16,6 +16,7 @@ static NSMutableDictionary<NSString *, dispatch_source_t> *mw_pendingLaunches;
 static int mw_lockStateToken = -1;
 static NSUInteger mw_overlayRefreshToken = 0;
 static BOOL mw_overlayRefreshPending = NO;
+static BOOL mw_systemSurfaceTransitioning = NO;
 
 static BOOL mw_controllerVisible(NSString *className) {
     Class cls = NSClassFromString(className);
@@ -38,7 +39,7 @@ static BOOL mw_screenLocked(void) {
 }
 
 static void mw_updateSystemOverlayVisibility(void) {
-    BOOL visible = mw_screenLocked() ||
+    BOOL visible = mw_systemSurfaceTransitioning || mw_screenLocked() ||
                    mw_controllerVisible(@"SBControlCenterController") ||
                    mw_controllerVisible(@"SBNotificationCenterController");
     [MWPassthroughWindow setSystemOverlaySuppressed:visible];
@@ -52,7 +53,7 @@ static void mw_scheduleSystemOverlayRefresh(void) {
     NSUInteger token = ++mw_overlayRefreshToken;
     if (mw_overlayRefreshPending) return;
     mw_overlayRefreshPending = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         mw_overlayRefreshPending = NO;
         if (token != mw_overlayRefreshToken) {
             mw_scheduleSystemOverlayRefresh();
@@ -277,7 +278,7 @@ static void mw_finishLaunch(NSString *bundleID, BOOL opened) {
 }
 
 static void mw_openWindow(NSString *bundleID, NSString *sceneID, BOOL launch) {
-    if (!bundleID.length || [bundleID isEqualToString:@"com.apple.springboard"]) return;
+    if (!bundleID.length || [bundleID isEqualToString:@"com.apple.springboard"] || mw_screenLocked()) return;
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ mw_openWindow(bundleID, sceneID, launch); });
         return;
@@ -372,24 +373,30 @@ void MWOpenAppInWindow(NSString *bundleID) {
 // Query the controller's final visibility after its animation has started.
 %hook SBControlCenterController
 - (void)presentAnimated:(BOOL)animated completion:(id)completion {
+    mw_systemSurfaceTransitioning = YES;
+    [MWPassthroughWindow setSystemOverlaySuppressed:YES];
     %orig;
     mw_scheduleSystemOverlayRefresh();
 }
 
 - (void)dismissAnimated:(BOOL)animated completion:(id)completion {
     %orig;
+    mw_systemSurfaceTransitioning = NO;
     mw_scheduleSystemOverlayRefresh();
 }
 %end
 
 %hook SBNotificationCenterController
 - (void)presentAnimated:(BOOL)animated completion:(id)completion {
+    mw_systemSurfaceTransitioning = YES;
+    [MWPassthroughWindow setSystemOverlaySuppressed:YES];
     %orig;
     mw_scheduleSystemOverlayRefresh();
 }
 
 - (void)dismissAnimated:(BOOL)animated completion:(id)completion {
     %orig;
+    mw_systemSurfaceTransitioning = NO;
     mw_scheduleSystemOverlayRefresh();
 }
 %end
