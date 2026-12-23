@@ -5,7 +5,8 @@
 
 #define MW_TITLEBAR_H       32.0
 #define MW_MIN_WINDOW_W    120.0
-#define MW_MIN_WINDOW_H    160.0
+// Keep the title controls usable without imposing a 128pt content height on video.
+#define MW_MIN_WINDOW_H    (MW_TITLEBAR_H + 72.0)
 
 // The scene stays at the display's native point size. Only its host's axes swap.
 static inline CGSize MWVisualSize(CGSize fixed, bool landscape) {
@@ -18,6 +19,14 @@ static inline CGRect MWOrientedFrame(CGRect frame, bool landscape) {
     if ((w > h) == landscape || h <= 0) return frame;
     return CGRectMake(CGRectGetMidX(frame) - h / 2, CGRectGetMidY(frame) - (w + MW_TITLEBAR_H) / 2,
                       h, w + MW_TITLEBAR_H);
+}
+
+// Signed deltas point outwards. Blend by distance so a purely horizontal or
+// vertical corner drag has the same response as dragging that edge alone.
+static inline CGFloat MWCornerWidthDelta(CGFloat dx, CGFloat dy, CGFloat aspect) {
+    CGFloat distance = fabs(dx) + fabs(dy);
+    if (distance == 0) return 0;
+    return (dx * fabs(dx) + aspect * dy * fabs(dy)) / distance;
 }
 
 // Fit with one scale factor for both axes, even when a safe area is too small
