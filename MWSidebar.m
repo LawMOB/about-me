@@ -5,6 +5,7 @@
 #import "MWWindowView.h"
 #import <QuartzCore/QuartzCore.h>
 #import "MWTouch.h"
+#import "MWWindowLayout.h"
 
 #define MWS_LOG(fmt, ...) NSLog(@"[MiniStage][Sidebar] " fmt, ##__VA_ARGS__)
 
@@ -41,6 +42,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 // measure inward travel and release velocity along the same local axis.
 @interface MWSidebarZone : UIView
 @property (nonatomic) BOOL tracking;
+@property (nonatomic) BOOL holdEnabled;
 @property (nonatomic, assign) BOOL inwardIsPositive;     // YES when the sidebar is on the left edge
 @property (nonatomic, copy) void (^onBegin)(void);
 @property (nonatomic, copy) void (^onDrag)(CGFloat inward, BOOL ended, CGFloat velocity);
@@ -75,7 +77,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     }
     _last = inward;
     _maxInward = MAX(_maxInward, inward);
-    if (!_active && inward > 3.0) _active = YES;
+    if (!_active && inward > (self.holdEnabled ? 8.0 : 3.0)) _active = YES;
     if (_active && self.onDrag) self.onDrag(MAX(0, inward), NO, _velocity);
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -140,6 +142,11 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     MWSidebarZone *_zone;              // invisible touch area on the edge
     UIScreenEdgePanGestureRecognizer *_edgePan;   // system-sanctioned edge swipe (works through the edge gesture gate)
     UIView *_handle;                   // the visible line
+    UILongPressGestureRecognizer *_hold;
+    UIView *_movePreview;              // the touch window stays still until release
+    CGPoint _moveStart, _moveFinger;
+    CGRect _moveTrack;
+    BOOL _moving;
     MWSidebarZoneWindow *_zoneWindow;  // tiny window that owns the edge zone
     UIVisualEffectView *_panel;
     UIScrollView *_scroll;
@@ -191,7 +198,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _zone.onBegin = ^{ [weakSelf mw_prepare]; };
     _zone.onDrag = ^(CGFloat inward, BOOL ended, CGFloat velocity) {
         MWSidebar *sb = weakSelf;
-        if (!sb || sb->_panDriving) return;                  // one source at a time, never both
+        if (!sb || sb->_moving || sb->_panDriving) return;                  // one source at a time, never both
         sb->_zoneDriving = !ended;
         if (ended) [sb mw_endDragInward:inward velocity:velocity];
         else [sb mw_dragTo:inward];
@@ -202,6 +209,15 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _edgePan.delaysTouchesBegan = NO;
     _edgePan.cancelsTouchesInView = NO;      // the zone keeps receiving the touches and drives the pull itself
     [_zone addGestureRecognizer:_edgePan];
+
+    _hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(mw_hold:)];
+    _hold.minimumPressDuration = 0.38;
+    _hold.allowableMovement = 8.0;
+    _hold.cancelsTouchesInView = NO;
+    _hold.delaysTouchesBegan = NO;
+    _hold.delaysTouchesEnded = NO;
+    _hold.enabled = NO;
+    [_zone addGestureRecognizer:_hold];
 
     _handle = [[UIView alloc] init];
     _handle.userInteractionEnabled = NO;
@@ -279,13 +295,91 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 - (void)hostBoundsDidChange {
     if (!self.superview) return;
-    if (!CGRectEqualToRect(self.frame, self.superview.bounds)) self.frame = self.superview.bounds;
+    if (!CGRectEqualToRect(self.frame, self.superview.bounds)) {
+        [self mw_cancelPull];
+        self.frame = self.superview.bounds;
+    }
     [self setNeedsLayout];
+}
+
+#pragma mark - Hold to reposition
+
+- (CGRect)mw_moveTrack {
+    CGRect safe = UIEdgeInsetsInsetRect(self.bounds, [MWPassthroughWindow hostSafeAreaInsets]);
+    return MWSidebarTrack(safe, MW_ZONE_H);
+}
+
+- (void)mw_cancelMove {
+    _moving = NO;
+    [_movePreview removeFromSuperview];
+    _movePreview = nil;
+    _handle.hidden = NO;
+    // Also disarm a hold that has not reached its recognition time yet.
+    if (_hold.enabled && (_hold.state == UIGestureRecognizerStatePossible ||
+                          _hold.state == UIGestureRecognizerStateBegan ||
+                          _hold.state == UIGestureRecognizerStateChanged)) {
+        _hold.enabled = NO;
+        _hold.enabled = _zone.holdEnabled;
+    }
+}
+
+- (void)mw_hold:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed ||
+        self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed]) {
+        if (_moving) [self mw_cancelMove];
+        return;
+    }
+    // This small window and the host have the same rotation. Only move a visual
+    // copy while tracking: moving the window itself would change the touch origin.
+    CGPoint finger = [gesture locationInView:_zone];
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        if (_opened || _dragging || _panDriving || _zoneDriving || !_zone.holdEnabled) return;
+        _moving = YES;
+        _zone.tracking = NO;
+        _preparedAt = 0;
+        _moveFinger = finger;
+        _moveTrack = [self mw_moveTrack];
+        CGRect handle = [self mw_handleRectInHost];
+        _moveStart = CGPointMake(CGRectGetMidX(handle), CGRectGetMidY(handle));
+        _handle.hidden = YES;
+        [self raise];
+        _movePreview = [[UIView alloc] initWithFrame:handle];
+        _movePreview.userInteractionEnabled = NO;
+        _movePreview.backgroundColor = UIColor.whiteColor;
+        _movePreview.layer.cornerRadius = handle.size.width / 2;
+        _movePreview.layer.shadowColor = UIColor.blackColor.CGColor;
+        _movePreview.layer.shadowOpacity = 0.45;
+        _movePreview.layer.shadowRadius = 4;
+        _movePreview.layer.shadowOffset = CGSizeZero;
+        _movePreview.transform = CGAffineTransformMakeScale(1.5, 1);
+        [self addSubview:_movePreview];
+        return;
+    }
+    if (!_moving) return;
+    CGFloat x = _moveStart.x + finger.x - _moveFinger.x;
+    CGFloat y = _moveStart.y + finger.y - _moveFinger.y;
+    CGFloat inset = _movePreview.bounds.size.width / 2 + 2;
+    x = MAX(CGRectGetMinX(_moveTrack) + inset, MIN(x, CGRectGetMaxX(_moveTrack) - inset));
+    y = MAX(CGRectGetMinY(_moveTrack), MIN(y, CGRectGetMaxY(_moveTrack)));
+    _movePreview.center = CGPointMake(x, y);
+    if (gesture.state != UIGestureRecognizerStateEnded) return;
+
+    CGFloat touchX = _moveStart.x + finger.x - _handle.center.x;
+    BOOL left = touchX < CGRectGetMidX(self.bounds);
+    CGFloat prior = [MWPrefs sidebarOffset];
+    CGFloat offset = fabs(y - _moveStart.y) < 1 ? prior : MWSidebarOffset(_moveTrack, y, prior);
+    [self mw_cancelMove];
+    if (left == _zone.inwardIsPositive && offset == prior) return;
+    [MWPrefs saveSidebarOnLeft:left offset:offset];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    [self pulseHandle];
 }
 
 // A rotation or system overlay can interrupt a swipe without delivering its
 // last touch. Disarm both sources before the old touch coordinates go stale.
 - (void)mw_cancelPull {
+    if (_zone.tracking || _moving) [self mw_cancelMove];
     if (!_zone.tracking && !_panDriving && !_zoneDriving && !_dragging) return;
     _zone.tracking = NO;
     _panDriving = _zoneDriving = NO;
@@ -307,6 +401,9 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 - (void)reloadFromPrefs {
     BOOL enabled = ![MWPassthroughWindow isSystemOverlaySuppressed] && [MWPrefs sidebarEnabled];
+    if (_moving) [self mw_cancelMove];
+    _zone.holdEnabled = enabled && [MWPrefs sidebarHoldToMove];
+    _hold.enabled = _zone.holdEnabled;
     self.hidden = !enabled;
     _zoneWindow.userInteractionEnabled = enabled;
     if (!enabled) {
@@ -340,14 +437,11 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 
 - (CGRect)mw_zoneFrame {
-    CGSize s = self.bounds.size;
-    UIEdgeInsets in = [MWPassthroughWindow hostSafeAreaInsets];
-    CGFloat available = MAX(0, s.height - in.top - in.bottom);
-    CGFloat height = MIN(MW_ZONE_H, available);
-    CGFloat margin = MIN(20.0, (available - height) / 2.0);
-    CGFloat free = available - height - 2.0 * margin;
-    CGFloat y = round(in.top + margin + free * [MWPrefs sidebarOffset]);
-    CGFloat x = [self mw_onLeft] ? in.left : s.width - in.right - MW_ZONE_W;
+    CGRect safe = UIEdgeInsetsInsetRect(self.bounds, [MWPassthroughWindow hostSafeAreaInsets]);
+    CGFloat height = MIN(MW_ZONE_H, MAX(0, safe.size.height));
+    CGRect track = MWSidebarTrack(safe, height);
+    CGFloat y = round(track.origin.y + track.size.height * [MWPrefs sidebarOffset] - height / 2.0);
+    CGFloat x = [self mw_onLeft] ? CGRectGetMinX(track) : CGRectGetMaxX(track) - MW_ZONE_W;
     return CGRectMake(x, y, MW_ZONE_W, height);
 }
 
@@ -384,6 +478,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
         CGAffineTransform rotation = self.superview.transform;
         UIInterfaceOrientation orientation = [MWPassthroughWindow hostOrientation];
         if (_zoneOrientation != orientation || _zone.inwardIsPositive != left ||
+            (_moving && !CGRectEqualToRect(_moveTrack, [self mw_moveTrack])) ||
             !CGSizeEqualToSize(_zone.bounds.size, hit.size) ||
             !CGAffineTransformEqualToTransform(_zone.transform, rotation)) {
             [self mw_cancelPull];
@@ -467,7 +562,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 
 - (void)mw_edgePan:(UIScreenEdgePanGestureRecognizer *)g {
-    if (self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed] || _zoneDriving) return;                // the raw touches already drive the pull
+    if (self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed] || _zoneDriving || _moving) return;                // the raw touches already drive the pull
     BOOL left = _zone.inwardIsPositive;
     CGFloat tx = [g translationInView:g.view].x;
     CGFloat vx = [g velocityInView:g.view].x;
@@ -649,7 +744,7 @@ static void MWRevealRow(MWSidebarButton *button, CGFloat progress, BOOL left) {
 }
 
 - (BOOL)mw_beginDrag {
-    if (_opened || _dragging || self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed]) return NO;
+    if (_opened || _dragging || _moving || self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed]) return NO;
     if (CACurrentMediaTime() - _preparedAt > 3.0) [self mw_rebuildItems];
     _preparedAt = 0;
     if (_panelHeight < 1) return NO;                        // nothing to show
@@ -785,7 +880,7 @@ static void MWRevealRow(MWSidebarButton *button, CGFloat progress, BOOL left) {
 
 // A small compression and rebound at landing, without moving the hit area.
 - (void)pulseHandle {
-    if (self.hidden || _opened || _morphing || _zoneWindow.hidden ||
+    if (self.hidden || _opened || _morphing || _moving || _zoneWindow.hidden ||
         [MWPassthroughWindow isSystemOverlaySuppressed] || UIAccessibilityIsReduceMotionEnabled()) return;
     CAKeyframeAnimation *pulse = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
     NSValue *rest = [NSValue valueWithCATransform3D:CATransform3DIdentity];
