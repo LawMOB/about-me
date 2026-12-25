@@ -112,20 +112,26 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 @end
 
-// Small dot under an app icon: the app still has a window (open or minimized).
-@interface MWSidebarDot : UIView
-@end
-@implementation MWSidebarDot
-@end
-
+// Animate each icon and its status dot together, regardless of how many apps are running.
 @interface MWSidebarButton : UIButton
 @property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic, strong) UIView *dot;
+@property (nonatomic) CGFloat rowOffset;   // signed distance from the handle in icon rows
 @end
 
 @implementation MWSidebarButton
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
-    self.transform = highlighted ? CGAffineTransformMakeScale(0.9, 0.9) : CGAffineTransformIdentity;
+    // The button itself may still be settling from the swipe.
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        self.imageView.transform = CGAffineTransformIdentity;
+        return;
+    }
+    [UIView animateWithDuration:(highlighted ? 0.08 : 0.24) delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.imageView.transform = highlighted ? CGAffineTransformMakeScale(0.90, 0.90) : CGAffineTransformIdentity;
+    } completion:nil];
 }
 @end
 
@@ -137,6 +143,10 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     MWSidebarZoneWindow *_zoneWindow;  // tiny window that owns the edge zone
     UIVisualEffectView *_panel;
     UIScrollView *_scroll;
+    NSArray<MWSidebarButton *> *_items;
+    NSUInteger _motionID;              // an interrupted close cannot hide a newer panel
+    BOOL _reduceMotion;
+    CGRect _pullStart, _pullEnd;       // capture geometry once per gesture
     UIInterfaceOrientation _zoneOrientation;
     BOOL _opened;
     BOOL _dragging;                    // panel is being pulled out by a finger (not committed yet)
@@ -144,9 +154,9 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     BOOL _zoneDriving;                 // the raw zone touches drive the drag
     BOOL _morphing;                    // panel frame is being animated / driven by a finger: layout must not touch it
     CFTimeInterval _preparedAt;        // items were built for the coming drag
-    CGFloat _panelHeight;
-    NSString *_tappedBundleID;         // icon the user tapped last (windows grow from / shrink to it)
-    CGPoint _tappedCenter;
+    CGFloat _panelHeight, _pullRadius;
+    NSString *_tappedBundleID;
+    CGRect _tappedFrame;
     CFTimeInterval _tappedAt;
 }
 
@@ -303,6 +313,8 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
         // The line is a separate UIWindow. Cancel both touch sources and
         // discard any partly presented panel, even during its spring animation.
         _zoneWindow.hidden = YES;
+        ++_motionID;
+        _tappedBundleID = nil;
         [self mw_cancelPull];
         _opened = _morphing = NO;
         _preparedAt = 0;
@@ -373,7 +385,20 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
         UIInterfaceOrientation orientation = [MWPassthroughWindow hostOrientation];
         if (_zoneOrientation != orientation || _zone.inwardIsPositive != left ||
             !CGSizeEqualToSize(_zone.bounds.size, hit.size) ||
-            !CGAffineTransformEqualToTransform(_zone.transform, rotation)) [self mw_cancelPull];
+            !CGAffineTransformEqualToTransform(_zone.transform, rotation)) {
+            [self mw_cancelPull];
+            _tappedBundleID = nil;
+            // Settle an interrupted release in the new host coordinates immediately.
+            if (_morphing) {
+                ++_motionID;
+                _morphing = NO;
+                [_panel.layer removeAllAnimations];
+                [_scroll.layer removeAllAnimations];
+                [_handle.layer removeAllAnimations];
+                _panel.hidden = !_opened;
+                _handle.alpha = 1;
+            }
+        }
         _zoneOrientation = orientation;
         _zone.inwardIsPositive = left;
         if (!CGRectEqualToRect(_zoneWindow.frame, screenRect)) _zoneWindow.frame = screenRect;
@@ -416,14 +441,22 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     return CGRectOffset([self mw_handleRectInZone:zone], zone.origin.x, zone.origin.y);
 }
 
-// Windows open from / minimize into the middle of this line.
-- (CGPoint)handleCenter {
-    if (self.hidden || !self.superview) return [self minimizeAnchor];
-    CGRect r = [self mw_handleRectInHost];
-    return CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+- (CGRect)minimizeRect {
+    if (!self.hidden && self.superview) return [self mw_handleRectInHost];
+    CGRect host = self.superview.bounds;
+    return CGRectMake(CGRectGetMidX(host), CGRectGetMaxY(host) + 40, 0, 0);
 }
 
-- (CGSize)handleSize { return [self mw_handleRectInHost].size; }
+// A launch can finish after the panel has collapsed. Never rebuild an invisible
+// list for a launch from the switcher or home screen.
+- (CGRect)launchRectForBundleID:(NSString *)bundleID {
+    if ([_tappedBundleID isEqualToString:bundleID]) {
+        _tappedBundleID = nil;
+        if (!self.hidden && CACurrentMediaTime() - _tappedAt < 4.0 && !CGRectIsEmpty(_tappedFrame))
+            return _tappedFrame;
+    }
+    return [self minimizeRect];
+}
 
 // Only the edge handle (and, while open, the panel / backdrop) take touches; everything else falls through.
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -435,7 +468,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 - (void)mw_edgePan:(UIScreenEdgePanGestureRecognizer *)g {
     if (self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed] || _zoneDriving) return;                // the raw touches already drive the pull
-    BOOL left = [self mw_onLeft];
+    BOOL left = _zone.inwardIsPositive;
     CGFloat tx = [g translationInView:g.view].x;
     CGFloat vx = [g velocityInView:g.view].x;
     CGFloat inward = MAX(0, left ? tx : -tx);
@@ -453,15 +486,6 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
             break;
         default: break;
     }
-}
-
-// Where a minimized window shrinks to / grows from (the sidebar handle; bottom of the screen if it is off).
-- (CGPoint)minimizeAnchor {
-    UIView *host = self.superview;
-    if (!host) return CGPointZero;
-    if (self.hidden) return CGPointMake(CGRectGetMidX(host.bounds), host.bounds.size.height + 40.0);
-    CGRect z = [self mw_zoneFrame];
-    return CGPointMake(CGRectGetMidX(z) + ([self mw_onLeft] ? -16.0 : 16.0), CGRectGetMidY(z));
 }
 
 #pragma mark - Items
@@ -497,6 +521,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
         }
     }
 
+    NSMutableArray<MWSidebarButton *> *items = [NSMutableArray array];
     __block CGFloat y = MW_PANEL_PAD;
     CGFloat x = (MW_PANEL_W - MW_ITEM) / 2.0;
 
@@ -514,15 +539,17 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
             [b setImage:MWIconForBundleID(bid) forState:UIControlStateNormal];
             [b addTarget:self action:@selector(appTapped:) forControlEvents:UIControlEventTouchUpInside];
             [_scroll addSubview:b];
+            [items addObject:b];
 
             // Dot under the icon: this app still has a window (brighter) or a minimized one (dimmer)
             MWWindowView *existing = [MWPassthroughWindow windowViewForBundleID:bid];
             if (existing) {
                 CGFloat d = 5.0;
-                MWSidebarDot *dot = [[MWSidebarDot alloc] initWithFrame:CGRectMake(x + (MW_ITEM - d) / 2.0, y + MW_ITEM + MAX(1.5, (MW_ITEM_GAP - d) / 2.0), d, d)];
+                UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(x + (MW_ITEM - d) / 2.0, y + MW_ITEM + MAX(1.5, (MW_ITEM_GAP - d) / 2.0), d, d)];
                 dot.layer.cornerRadius = d / 2.0;
                 dot.backgroundColor = [[UIColor labelColor] colorWithAlphaComponent:existing.isMinimized ? 0.45 : 0.9];
                 dot.userInteractionEnabled = NO;
+                b.dot = dot;
                 [_scroll addSubview:dot];
             }
             y += MW_ITEM + MW_ITEM_GAP;
@@ -542,13 +569,14 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     NSUInteger count = favs.count + recents.count;
     CGFloat contentH = count ? (y - MW_ITEM_GAP + MW_PANEL_PAD) : 0;
     _scroll.contentSize = CGSizeMake(MW_PANEL_W, contentH);
+    _items = items;
     _panelHeight = contentH;
 }
 
 #pragma mark - Open / close (pull out, spring in)
 
 // How far the finger has to travel for the panel to be fully out.
-- (CGFloat)mw_travel { return MW_PANEL_W + 24.0 + MW_PANEL_MARGIN; }
+- (CGFloat)mw_travel { return _pullEnd.size.width + 24.0 + MW_PANEL_MARGIN; }
 
 // Finger distance -> how far the panel has been pulled. 1:1 up to the open position, then it stretches
 // against a rubber band (so pulling further feels elastic instead of hitting a wall).
@@ -558,18 +586,28 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     return T + 26.0 * (1.0 - exp(-(d - T) / 46.0));
 }
 
-- (NSArray<UIView *> *)mw_itemViews {
-    NSMutableArray *items = [NSMutableArray array];
-    for (UIView *v in _scroll.subviews)
-        if ([v isKindOfClass:[MWSidebarButton class]] || [v isKindOfClass:[MWSidebarDot class]]) [items addObject:v];
-    return items;
-}
-
 // Builds the icons as soon as a finger lands on the edge, so the first frames of the pull are not spent on that.
 - (void)mw_prepare {
     if (_opened || _dragging || _morphing || self.hidden) return;
     [self mw_rebuildItems];
     _preparedAt = CACurrentMediaTime();
+}
+
+// The nearest row leads, with the rows above and below fanning out from it.
+static void MWRevealRow(MWSidebarButton *button, CGFloat progress, BOOL left) {
+    CGFloat rest = 1.0 - progress;
+    CGFloat size = button.bounds.size.width;
+    CGFloat dx = (left ? -1.0 : 1.0) * size * 0.32 * rest;
+    CGFloat dy = -MAX(-3.0, MIN(3.0, button.rowOffset)) * size * 0.16 * rest;
+    CGFloat scale = 1.0 - 0.44 * rest;
+    button.alpha = progress;
+    button.transform = CGAffineTransformMake(scale, 0, 0, scale, dx, dy);
+    UIView *dot = button.dot;
+    if (dot) {
+        dot.alpha = progress;
+        dy -= (dot.center.y - button.center.y) * (1.0 - scale);
+        dot.transform = CGAffineTransformMake(scale, 0, 0, scale, dx, dy);
+    }
 }
 
 // The edge line itself is pulled out: it follows the finger, stretches and grows into the panel (width, height,
@@ -578,11 +616,15 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     CGFloat T = [self mw_travel];
     CGFloat p = MAX(0, MIN(1, pull / T));
     CGFloat over = MAX(0, pull - T);
-    CGRect H = [self mw_handleRectInHost];
-    CGRect F = [self mw_openPanelFrame];
-    BOOL left = [self mw_onLeft];
+    CGRect H = _pullStart, F = _pullEnd;
+    BOOL left = _zone.inwardIsPositive;
 
-    CGFloat q = MIN(1.0, p / 0.8);
+    if (_reduceMotion) {
+        _panel.alpha = MIN(1.0, p * 2.0);
+        _handle.alpha = 1.0 - _panel.alpha;
+        return;
+    }
+    CGFloat q = MIN(1.0, p / 0.86);
     CGFloat e = 1.0 - (1.0 - q) * (1.0 - q);                 // fast at first: the line reacts immediately
     CGFloat w = H.size.width + (F.size.width - H.size.width) * e + over * 0.8;
     CGFloat h = H.size.height + (F.size.height - H.size.height) * e;
@@ -591,7 +633,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
                      : (CGRectGetMaxX(H) + (CGRectGetMaxX(F) - CGRectGetMaxX(H)) * e) - w;
 
     _panel.frame = CGRectMake(x, cy - h / 2.0, w, h);
-    CGFloat r0 = H.size.width / 2.0, r1 = MWPS(24.0);
+    CGFloat r0 = H.size.width / 2.0, r1 = _pullRadius;
     _panel.layer.cornerRadius = MIN(MIN(w, h) / 2.0, r0 + (r1 - r0) * e);
     _scroll.frame = CGRectMake((w - F.size.width) / 2.0, (h - F.size.height) / 2.0, F.size.width, F.size.height);
 
@@ -599,12 +641,10 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     _panel.alpha = cross;
     _handle.alpha = 1.0 - cross;
 
-    NSArray *items = [self mw_itemViews];
-    for (NSUInteger i = 0; i < items.count; i++) {
-        UIView *v = items[i];
-        CGFloat local = MAX(0, MIN(1, (p - 0.4) * 2.4 - 0.06 * MIN(i, 10)));
-        v.alpha = local;
-        v.transform = CGAffineTransformMakeScale(0.45 + 0.55 * local, 0.45 + 0.55 * local);
+    for (MWSidebarButton *item in _items) {
+        CGFloat phase = 0.05 * MIN(5.0, fabs(item.rowOffset));
+        CGFloat t = MAX(0.0, MIN(1.0, (p - 0.22 - phase) / 0.53));
+        MWRevealRow(item, t * t * (3.0 - 2.0 * t), left);
     }
 }
 
@@ -613,6 +653,8 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     if (CACurrentMediaTime() - _preparedAt > 3.0) [self mw_rebuildItems];
     _preparedAt = 0;
     if (_panelHeight < 1) return NO;                        // nothing to show
+    ++_motionID;
+    _reduceMotion = UIAccessibilityIsReduceMotionEnabled();
     _dragging = YES;
     _morphing = YES;
     MWS_LOG(@"drag begin");
@@ -622,10 +664,23 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     [_panel.layer removeAllAnimations];
     [_scroll.layer removeAllAnimations];
     [_handle.layer removeAllAnimations];
+    [_backdrop.layer removeAllAnimations];
+    _scroll.alpha = 1;
     _panel.transform = CGAffineTransformIdentity;
     [self raise];
     [self layoutIfNeeded];
     if (!_dragging) return NO;
+    _pullStart = [self mw_handleRectInHost];
+    _pullEnd = [self mw_openPanelFrame];
+    _pullRadius = MWPS(24.0);
+    _scroll.frame = (CGRect){ CGPointZero, _pullEnd.size };
+    CGFloat origin = CGRectGetMidY(_pullStart) - _pullEnd.origin.y + _scroll.contentOffset.y;
+    CGFloat pitch = MW_ITEM + MW_ITEM_GAP;
+    for (MWSidebarButton *item in _items) item.rowOffset = (item.center.y - origin) / pitch;
+    if (_reduceMotion) {
+        _panel.frame = _pullEnd;
+        _panel.layer.cornerRadius = _pullRadius;
+    }
     [self mw_applyPull:0];
     return YES;
 }
@@ -635,6 +690,44 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     [self mw_applyPull:[self mw_pullForFingerDistance:inward]];
 }
 
+- (void)mw_finishOpenAnimated:(BOOL)animated velocity:(CGFloat)velocity {
+    _dragging = NO;
+    _opened = YES;
+    NSUInteger motion = ++_motionID;
+    _zoneWindow.hidden = YES;
+    _backdrop.hidden = NO;
+    _backdrop.alpha = 1;
+    CGRect frame = [self mw_openPanelFrame];
+    UIViewAnimationOptions options = UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState;
+    void (^expand)(void) = ^{
+        self->_panel.frame = frame;
+        self->_panel.alpha = 1;
+        self->_panel.layer.cornerRadius = MWPS(24.0);
+        self->_scroll.frame = (CGRect){ CGPointZero, frame.size };
+    };
+    void (^settled)(BOOL) = ^(BOOL finished) {
+        if (motion != self->_motionID || !self->_opened) return;
+        self->_morphing = NO;
+        self->_panel.frame = [self mw_openPanelFrame];
+        self->_scroll.frame = self->_panel.bounds;
+    };
+    if (!animated || _reduceMotion) {
+        for (MWSidebarButton *item in _items) MWRevealRow(item, 1, NO);
+        [UIView animateWithDuration:(animated ? 0.14 : 0) delay:0 options:options animations:expand completion:settled];
+        return;
+    }
+
+    [UIView animateWithDuration:0.48 delay:0 usingSpringWithDamping:0.79 initialSpringVelocity:velocity
+                        options:options animations:expand completion:settled];
+    for (MWSidebarButton *item in _items) {
+        if (item.alpha >= 1.0) continue;
+        // Cap the delay on tall lists; a long pull already revealed most of the rows.
+        NSTimeInterval delay = 0.018 * MIN(5.0, fabs(item.rowOffset)) * (1.0 - item.alpha);
+        [UIView animateWithDuration:0.39 delay:delay usingSpringWithDamping:0.68 initialSpringVelocity:velocity * 0.4
+                            options:options animations:^{ MWRevealRow(item, 1, NO); } completion:nil];
+    }
+}
+
 - (void)mw_endDragInward:(CGFloat)inward velocity:(CGFloat)velocity {
     if (!_dragging) return;
     CGFloat T = [self mw_travel];
@@ -642,132 +735,66 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     BOOL landscape = self.bounds.size.width > self.bounds.size.height;
     BOOL open = landscape ? (pull >= T * 0.20 || (pull >= 6.0 && velocity > 260.0))
                           : (pull >= T * 0.30 || velocity > 350.0);
-    CGFloat remaining = MAX(40.0, fabs(T - pull));
-    CGFloat springV = MAX(0.0, MIN(10.0, velocity / remaining));    // keep the speed of the finger
-    CGRect F = [self mw_openPanelFrame];
-
-    if (open) {
-        _dragging = NO;
-        _opened = YES;
-        MWS_LOG(@"open");
-        _zoneWindow.hidden = YES;
-        _backdrop.hidden = NO;
-        _backdrop.alpha = 1;
-        NSArray *items = [self mw_itemViews];
-        [UIView animateWithDuration:0.65 delay:0 usingSpringWithDamping:0.74 initialSpringVelocity:springV
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            self->_panel.frame = F;
-            self->_panel.alpha = 1;
-            self->_panel.layer.cornerRadius = MWPS(24.0);
-            self->_scroll.frame = CGRectMake(0, 0, F.size.width, F.size.height);
-        } completion:^(BOOL finished) {
-            if (!self->_opened) return;
-            self->_morphing = NO;
-            self->_panel.frame = [self mw_openPanelFrame];
-            self->_scroll.frame = self->_panel.bounds;
-        }];
-        [items enumerateObjectsUsingBlock:^(UIView *v, NSUInteger i, BOOL *stop) {
-            [UIView animateWithDuration:0.45 delay:0.015 * MIN(i, 10) usingSpringWithDamping:0.72 initialSpringVelocity:0.5
-                                options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
-                v.alpha = 1;
-                v.transform = CGAffineTransformIdentity;
-            } completion:nil];
-        }];
-    } else {
-        // let go too early: the stretched line snaps back into the edge
-        _dragging = NO;
-        CGRect H = [self mw_handleRectInHost];
-        [UIView animateWithDuration:0.38 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0
-                            options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            self->_panel.frame = H;
-            self->_panel.layer.cornerRadius = H.size.width / 2.0;
-            self->_panel.alpha = 0;
-            self->_handle.alpha = 1;
-        } completion:^(BOOL finished) {
-            if (!self->_opened && !self->_dragging) {
-                self->_panel.hidden = YES;
-                self->_morphing = NO;
-                self->_handle.alpha = 1;
-            }
-        }];
-    }
+    if (!open) { [self closeAnimated:YES]; return; }
+    CGFloat springV = pull < T ? MAX(0.0, MIN(6.0, velocity / MAX(40.0, T - pull))) : 0;
+    [self mw_finishOpenAnimated:YES velocity:springV];
 }
 
 - (void)openAnimated:(BOOL)animated {
     if (_opened || self.hidden) return;
     if (!_dragging && ![self mw_beginDrag]) return;
-    [self mw_endDragInward:[self mw_travel] velocity:900.0];
+    [self mw_finishOpenAnimated:animated velocity:2.0];
 }
 
 - (void)closeAnimated:(BOOL)animated {
-    if (_dragging) { [self mw_endDragInward:0 velocity:0]; return; }
-    if (!_opened) return;
-    _opened = NO;
-    MWS_LOG(@"close");
-    _zoneWindow.hidden = ![MWPrefs sidebarEnabled] || [MWPassthroughWindow isSystemOverlaySuppressed];
+    if (!_opened && !_dragging) return;
+    BOOL cancelled = _dragging;
+    NSUInteger motion = ++_motionID;
+    _opened = _dragging = NO;
     _morphing = YES;
-    _handle.alpha = 0;
+    _backdrop.hidden = YES;
+    if (!cancelled) _handle.alpha = 0;
+    _zoneWindow.hidden = ![MWPrefs sidebarEnabled] || [MWPassthroughWindow isSystemOverlaySuppressed];
 
-    CGRect H = [self mw_handleRectInHost];
+    CGRect handle = [self mw_handleRectInHost];
+    BOOL fadeOnly = _reduceMotion || UIAccessibilityIsReduceMotionEnabled();
+    UIViewAnimationOptions options = UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState;
     void (^hide)(void) = ^{
-        self->_backdrop.alpha = 0;
-        self->_panel.frame = H;                                   // the panel shrinks back into the line
-        self->_panel.layer.cornerRadius = H.size.width / 2.0;
-        self->_scroll.frame = CGRectMake((H.size.width - self->_scroll.bounds.size.width) / 2.0, (H.size.height - self->_scroll.bounds.size.height) / 2.0, self->_scroll.bounds.size.width, self->_scroll.bounds.size.height);
+        if (!fadeOnly) {
+            self->_panel.frame = handle;
+            self->_panel.layer.cornerRadius = handle.size.width / 2.0;
+            self->_scroll.center = CGPointMake(handle.size.width / 2.0, handle.size.height / 2.0);
+        }
         self->_panel.alpha = 0;
         self->_handle.alpha = 1;
     };
     void (^done)(BOOL) = ^(BOOL finished) {
-        if (!self->_opened && !self->_dragging) {
-            self->_backdrop.hidden = YES;
-            self->_panel.hidden = YES;
-            self->_morphing = NO;
-            self->_handle.alpha = 1;
-        }
+        if (motion != self->_motionID) return;
+        self->_panel.hidden = YES;
+        self->_morphing = NO;
     };
-    if (animated) {
-        [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:0
-                            options:UIViewAnimationOptionBeginFromCurrentState
-                         animations:hide completion:done];
-    } else {
-        hide();
-        done(YES);
+    if (!animated || fadeOnly) {
+        [UIView animateWithDuration:(animated ? 0.13 : 0) delay:0 options:options animations:hide completion:done];
+        return;
     }
+    [UIView animateWithDuration:0.13 delay:0 options:options | UIViewAnimationOptionCurveEaseOut
+                     animations:^{ self->_scroll.alpha = 0; } completion:nil];
+    [UIView animateWithDuration:(cancelled ? 0.27 : 0.32) delay:0 usingSpringWithDamping:0.89 initialSpringVelocity:1.2
+                        options:options animations:hide completion:done];
 }
 
-// A window just flew into the sidebar: the handle gives a small bump, as if it swallowed it.
+// A small compression and rebound at landing, without moving the hit area.
 - (void)pulseHandle {
-    if (!_handle || _opened || _dragging) return;
-    [_handle.layer removeAllAnimations];
-    _handle.transform = CGAffineTransformIdentity;
-    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-        self->_handle.transform = CGAffineTransformMakeScale(2.2, 1.18);
-    } completion:^(BOOL f) {
-        [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.5 initialSpringVelocity:0 options:0 animations:^{
-            self->_handle.transform = CGAffineTransformIdentity;
-        } completion:nil];
-    }];
-}
-
-// Where an app's icon is (host coordinates): a window opening grows out of it, a minimizing one shrinks into it.
-// The panel is laid out (not shown) if needed, so it also works while the panel is closed.
-- (CGPoint)iconCenterForBundleID:(NSString *)bundleID {
-    if (bundleID.length && [_tappedBundleID isEqualToString:bundleID] && CACurrentMediaTime() - _tappedAt < 4.0)
-        return _tappedCenter;
-    if (self.hidden || !self.superview || !bundleID.length) return [self minimizeAnchor];
-    if (!_opened && !_dragging) {
-        [self mw_rebuildItems];
-        [self layoutIfNeeded];
-    }
-    CGRect pf = _panelHeight > 0 ? [self mw_openPanelFrame] : CGRectZero;
-    for (UIView *v in _scroll.subviews) {
-        if ([v isKindOfClass:[MWSidebarButton class]] && [((MWSidebarButton *)v).bundleID isEqualToString:bundleID]) {
-            return CGPointMake(pf.origin.x + v.center.x, pf.origin.y + v.center.y - _scroll.contentOffset.y);
-        }
-    }
-    return [self minimizeAnchor];
+    if (self.hidden || _opened || _morphing || _zoneWindow.hidden ||
+        [MWPassthroughWindow isSystemOverlaySuppressed] || UIAccessibilityIsReduceMotionEnabled()) return;
+    CAKeyframeAnimation *pulse = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+    NSValue *rest = [NSValue valueWithCATransform3D:CATransform3DIdentity];
+    pulse.values = @[rest, [NSValue valueWithCATransform3D:CATransform3DMakeScale(1.75, 0.88, 1)],
+                     [NSValue valueWithCATransform3D:CATransform3DMakeScale(0.94, 1.06, 1)], rest];
+    pulse.keyTimes = @[@0, @0.23, @0.55, @1];
+    pulse.calculationMode = kCAAnimationCubic;
+    pulse.duration = 0.32;
+    [_handle.layer addAnimation:pulse forKey:@"mw.landing"];
 }
 
 #pragma mark - Actions
@@ -777,8 +804,10 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     NSString *bid = button.bundleID;
     _tappedBundleID = bid;
     _tappedAt = CACurrentMediaTime();
-    CGRect pf = [self mw_openPanelFrame];
-    _tappedCenter = CGPointMake(pf.origin.x + button.center.x, pf.origin.y + button.center.y - _scroll.contentOffset.y);
+    CALayer *icon = button.layer.presentationLayer;
+    CALayer *host = self.layer.presentationLayer;
+    _tappedFrame = icon && host ? [icon convertRect:icon.bounds toLayer:host]
+                                : [button convertRect:button.bounds toView:self];
     [self closeAnimated:YES];
     if (bid.length) MWOpenAppInWindow(bid);
 }
