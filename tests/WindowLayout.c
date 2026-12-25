@@ -24,6 +24,21 @@ int main(void) {
     assert(MWPresentationForSurfaces(mode, true, false, false) == MWLocked);
     assert(MWPresentationForSurfaces(mode, false, true, false) == MWBehindPanel);
 
+    // Dragging outside the usable area snaps to the highest/lowest setting.
+    // A saved fraction stays relative to the usable track after rotation.
+    CGRect track = MWSidebarTrack(CGRectMake(0, 44, 414, 818), 108);
+    assert(CGRectGetMinY(track) == 118 && CGRectGetMaxY(track) == 788);
+    assert(MWSidebarOffset(track, -100, 0.45) == 0);
+    assert(MWSidebarOffset(track, 950, 0.45) == 1);
+    CGFloat savedOffset = MWSidebarOffset(track, 285.5, 0.45);
+    assert(savedOffset == 0.25);
+    CGRect wideTrack = MWSidebarTrack(CGRectMake(44, 0, 808, 393), 108);
+    assert(CGRectGetMinX(wideTrack) == 44 && CGRectGetMaxX(wideTrack) == 852);
+    assert(CGRectGetMinY(wideTrack) + savedOffset * wideTrack.size.height == 135.25);
+    assert(MWSidebarOffset(wideTrack, 135.25, 0.45) == savedOffset);
+    CGRect shortTrack = MWSidebarTrack(CGRectMake(0, 0, 414, 85), 108);
+    assert(MWSidebarOffset(shortTrack, 120, 0.45) == 0.45);
+
     // Rotate only the content, keeping the title bar on top and the center fixed.
     CGRect portrait = CGRectMake(47, 56, 320, 568 + MW_TITLEBAR_H);
     CGRect landscape = MWOrientedFrame(portrait, true);
@@ -47,38 +62,28 @@ int main(void) {
     assert(MWCornerWidthDelta(-40, -20, 2) == -40);
     assert(MWCornerWidthDelta(20, 40, 0.5) == 20);
 
-    // The green button leaves the status bar and title above the app. The full
-    // scene, including the bottom row, fits the available height at 1:1.
+    // Measure full-height content, including a tab bar pinned to the native
+    // screen bottom. The app starts below the title and ends above the indicator.
     CGRect maximized = MWMaximizedFrame(CGRectMake(0, 0, 414, 896), 44, 34);
-    assert(CGRectEqualToRect(maximized, CGRectMake(0, 44, 414, 828)));
+    assert(CGRectEqualToRect(maximized, CGRectMake(0, 44, 414, 818)));
     CGSize area = MWAppViewport(maximized.size);
-    assert(CGSizeEqualToSize(area, CGSizeMake(414, 796)));
-    CGSize scene = MWTargetSceneSize(phone, area, true, false);
-    assert(CGSizeEqualToSize(scene, area));
-    CGSize scale = MWContentScale(scene, area, true);
-    assert(scale.width == 1 && scale.height == 1);
-    assert(CGRectGetMinY(maximized) + MW_TITLEBAR_H + scene.height * scale.height == 872);
-    assert(CGSizeEqualToSize(MWTargetSceneSize(phone, area, false, false), phone));
+    assert(CGSizeEqualToSize(area, CGSizeMake(414, 786)));
+    CGSize scale = MWContentScale(phone, area, true);
+    CGFloat top = CGRectGetMinY(maximized) + MW_TITLEBAR_H;
+    assert(scale.width == 1 && top == 76);
+    assert(fabs(top + phone.height * scale.height - 862) < 0.001);
+    CGFloat tabCenter = top + (phone.height - 34 - 24.5) * scale.height;
+    assert(tabCenter > top && tabCenter < 862);
+    assert(fabs((tabCenter - top) / scale.height - 837.5) < 0.001);
 
-    // Landscape uses the complete width and swaps axes exactly once at the
-    // scene boundary. Restoring reverts to the native scene size.
     CGRect wide = MWMaximizedFrame(CGRectMake(0, 0, 896, 414), 0, 21);
-    assert(CGRectGetMaxY(wide) == 394);
+    assert(CGRectGetMaxY(wide) == 393);
     CGSize wideArea = MWAppViewport(wide.size);
-    CGSize wideScene = MWTargetSceneSize(phone, wideArea, true, true);
-    assert(CGSizeEqualToSize(wideScene, CGSizeMake(362, 896)));
-    assert(CGSizeEqualToSize(MWVisualSize(wideScene, true), wideArea));
-    assert(CGSizeEqualToSize(MWTargetSceneSize(phone, wideArea, false, true), phone));
+    assert(CGSizeEqualToSize(wideArea, CGSizeMake(896, 361)));
+    CGSize wideScale = MWContentScale(MWVisualSize(phone, true), wideArea, true);
+    assert(wideScale.width == 1);
+    assert(fabs(MW_TITLEBAR_H + phone.width * wideScale.height - 393) < 0.001);
     assert(CGRectGetMaxY(MWMaximizedFrame(CGRectMake(0, 0, 375, 667), 20, 0)) == 667);
-
-    // Fixed-size fallback: both edges meet the viewport, including when
-    // landscape is requested. Normal floating mode remains proportional.
-    CGSize fallback = MWContentScale(phone, area, true);
-    assert(fabs(phone.width * fallback.width - area.width) < 0.001);
-    assert(fabs(phone.height * fallback.height - area.height) < 0.001);
-    CGSize wideFallback = MWContentScale(MWVisualSize(phone, true), wideArea, true);
-    assert(fabs(phone.height * wideFallback.width - wideArea.width) < 0.001);
-    assert(fabs(phone.width * wideFallback.height - wideArea.height) < 0.001);
     CGSize fit = MWContentScale(phone, area, false);
     assert(fit.width == fit.height && fit.height < 1);
 
