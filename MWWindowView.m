@@ -199,14 +199,11 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic) CGRect videoReturnFrame;
 @property (nonatomic) UIInterfaceOrientation videoReturnOrientation;
 @property (nonatomic) int enterToken;
-@property (nonatomic) int enterLeftToken;
-@property (nonatomic) int enterRightToken;
 @property (nonatomic) int exitToken;
 
 @property (nonatomic) NSUInteger sceneToken;
 @property (nonatomic) BOOL scenePending;
 @property (nonatomic) BOOL hasSavedFrame;
-@property (nonatomic, strong) NSTimer *reassertTimer;
 @property (nonatomic, strong) UIView *curtain;
 @property (nonatomic) BOOL curtainDropped;
 @property (nonatomic) BOOL appPaused;
@@ -218,7 +215,6 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 - (void)mw_teardown;
 - (void)mw_listenForVideoFullscreen;
 - (void)mw_videoFullscreenChanged:(BOOL)fullscreen;
-- (void)mw_videoFullscreenChanged:(BOOL)fullscreen orientation:(UIInterfaceOrientation)orientation;
 @end
 
 @implementation MWWindowView
@@ -233,7 +229,6 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.clipsToBounds = NO;                       // shadow + resize handles live outside the bounds
     self.isOpen = YES;
     _enterToken = _exitToken = -1;
-    _enterLeftToken = _enterRightToken = -1;
 
     // Shadow
     self.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -479,7 +474,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)mw_updateRotateButton {
     BOOL landscape = UIInterfaceOrientationIsLandscape(self.requestedOrientation ?: self.layoutOrientation);
-    self.rotateButton.hidden = !(self.supportedMask & UIInterfaceOrientationMaskLandscape);
+    self.rotateButton.hidden = self.isFullscreen || !(self.supportedMask & UIInterfaceOrientationMaskLandscape);
     self.rotateButton.enabled = !self.videoFullscreen && (!landscape || (self.supportedMask & UIInterfaceOrientationMaskPortrait));
     NSString *symbol = landscape ? @"rectangle.portrait" : @"rectangle";
     [self.rotateButton setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
@@ -527,8 +522,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     self.activeResize = nil;
     BOOL rotating = self.requestedOrientation && self.requestedOrientation != self.layoutOrientation;
     [self mw_syncSceneGeometry];
-    CGRect safeBounds = [self mw_safeBounds];
+    [MWPassthroughWindow updateKeyboardView:self.keyboardHostView orientation:self.layoutOrientation];
     UIEdgeInsets insets = [MWPassthroughWindow hostSafeAreaInsets];
+    CGRect safeBounds = UIEdgeInsetsInsetRect(self.superview.bounds, insets);
     CGRect fullscreenBounds = CGRectMake(0, insets.top, self.superview.bounds.size.width,
                                          MAX(0, self.superview.bounds.size.height - insets.top - insets.bottom));
     CGRect frame = self.isFullscreen ? fullscreenBounds : MWFitFrame(self.normalFrame, safeBounds);
@@ -601,41 +597,29 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     if (notify_register_dispatch(MW_YOUTUBE_ENTER, &_enterToken, dispatch_get_main_queue(), ^(int token) {
         [weakSelf mw_videoFullscreenChanged:YES];
     }) != NOTIFY_STATUS_OK) _enterToken = -1;
-    if (notify_register_dispatch(MW_YOUTUBE_ENTER_LEFT, &_enterLeftToken, dispatch_get_main_queue(), ^(int token) {
-        [weakSelf mw_videoFullscreenChanged:YES orientation:UIInterfaceOrientationLandscapeLeft];
-    }) != NOTIFY_STATUS_OK) _enterLeftToken = -1;
-    if (notify_register_dispatch(MW_YOUTUBE_ENTER_RIGHT, &_enterRightToken, dispatch_get_main_queue(), ^(int token) {
-        [weakSelf mw_videoFullscreenChanged:YES orientation:UIInterfaceOrientationLandscapeRight];
-    }) != NOTIFY_STATUS_OK) _enterRightToken = -1;
     if (notify_register_dispatch(MW_YOUTUBE_EXIT, &_exitToken, dispatch_get_main_queue(), ^(int token) {
         [weakSelf mw_videoFullscreenChanged:NO];
     }) != NOTIFY_STATUS_OK) _exitToken = -1;
     // Don't enter a mode we can't leave if registration partially failed.
-    if (_enterToken < 0 || _enterLeftToken < 0 || _enterRightToken < 0 || _exitToken < 0) {
+    if (_enterToken < 0 || _exitToken < 0) {
         [self mw_stopObserving];
         NSLog(@"[MiniStage] Could not subscribe to YouTube fullscreen events");
     }
 }
 
 - (void)mw_videoFullscreenChanged:(BOOL)fullscreen {
-    [self mw_videoFullscreenChanged:fullscreen orientation:UIInterfaceOrientationUnknown];
-}
-
-- (void)mw_videoFullscreenChanged:(BOOL)fullscreen orientation:(UIInterfaceOrientation)orientation {
-    if (self.closing || _enterToken < 0 || _enterLeftToken < 0 || _enterRightToken < 0 || _exitToken < 0) return;
-    if (!fullscreen && !self.videoFullscreen) return;
+    if (self.closing || _enterToken < 0 || _exitToken < 0 || fullscreen == self.videoFullscreen) return;
     if (fullscreen) {
-        if (!self.videoFullscreen) {
-            self.videoReturnFrame = self.normalFrame;
-            self.videoReturnOrientation = self.requestedOrientation;
-        }
-        UIInterfaceOrientation target = UIInterfaceOrientationIsLandscape(orientation) ? orientation : [self mw_landscapeOrientation];
-        if (self.videoFullscreen && self.requestedOrientation == target) return;
-        self.requestedOrientation = target;
+        self.videoReturnFrame = self.normalFrame;
+        self.videoReturnOrientation = self.requestedOrientation;
+        // Use exactly the same side as the manual rotation button. The player
+        // supplies the fullscreen state, never the physical display direction.
+        self.requestedOrientation = [self mw_landscapeOrientation];
         self.normalFrame = MWOrientedFrame(self.videoReturnFrame, true);
     } else {
         self.normalFrame = self.videoReturnFrame;
-        self.requestedOrientation = self.videoReturnOrientation;
+        self.requestedOrientation = UIInterfaceOrientationIsLandscape(self.videoReturnOrientation)
+            ? [self mw_landscapeOrientation] : self.videoReturnOrientation;
         self.videoReturnFrame = CGRectZero;
     }
     self.videoFullscreen = fullscreen;
@@ -645,11 +629,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)mw_stopObserving {
     if (_enterToken >= 0) notify_cancel(_enterToken);
-    if (_enterLeftToken >= 0) notify_cancel(_enterLeftToken);
-    if (_enterRightToken >= 0) notify_cancel(_enterRightToken);
     if (_exitToken >= 0) notify_cancel(_exitToken);
     _enterToken = _exitToken = -1;
-    _enterLeftToken = _enterRightToken = -1;
     if (_observingScene) {
         _observingScene = NO;
         @try {
@@ -793,7 +774,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         CALayer *visible = self.mainView.layer.presentationLayer;
         CGSize from = visible ? visible.bounds.size : area;
         if (from.width < 1 || from.height < 1) from = area;
-        CGFloat initialScale = MIN(from.width / size.width, from.height / size.height);
+        CGFloat initialScale = MWContentScale(size, from, self.isFullscreen);
         [UIView performWithoutAnimation:^{
             [wrapper.layer removeAnimationForKey:@"transform"];
             wrapper.transform = CGAffineTransformMakeScale(initialScale, initialScale);
@@ -802,8 +783,9 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
             for (UIView *host in self.contentView.subviews) host.frame = self.contentView.bounds;
         }];
     }
-    wrapper.center = CGPointMake(area.width / 2, area.height / 2);
-    CGFloat scale = MIN(area.width / size.width, area.height / size.height);
+    CGFloat scale = MWContentScale(size, area, self.isFullscreen);
+    // Fill the maximized window while keeping the app’s top edge visible.
+    wrapper.center = MWContentCenter(size, area, scale, self.isFullscreen);
     wrapper.transform = CGAffineTransformMakeScale(scale, scale);
 }
 
@@ -832,6 +814,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         MWWindowView *w = weakSelf;
         if (!w || token != w.sceneToken || !w.scenePending || w.closing) return;
         w.scenePending = NO;
+        [MWPassthroughWindow updateKeyboardView:w.keyboardHostView orientation:w.layoutOrientation];
         if (w.isOpen && w.contentView.subviews.count) [w mw_dropCurtain];
     };
     if (MWApplyGeometry(self.scene, next, settled)) {
@@ -844,6 +827,13 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
         self.layoutOrientation = current.orientation;
         NSLog(@"[MiniStage] Scene update failed for %@", self.bundleIdentifier);
     }
+}
+
+// Reuse the keep-alive tick; a second timer per scene just wakes SpringBoard.
+- (void)mw_maintainScene {
+    if (self.closing || !self.scene || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
+    if (self.isOpen && !self.scenePending) [self mw_syncSceneGeometry];
+    if (!self.scenePending) [MWSceneHelper setSceneForeground:self.scene foreground:YES];
 }
 
 - (void)mw_dropCurtain {
@@ -865,18 +855,11 @@ static NSArray *MWLayerArray(id collection) {
 
 #pragma mark - Layer Updates
 
-// Shared window that shows the keyboard layer of whichever windowed app is typing.
-static MWPassthroughWindow *MWKeyboardWindow(void) {
-    static MWPassthroughWindow *kbWindow = nil;
-    if (!kbWindow) {
-        kbWindow = [[MWPassthroughWindow alloc] initWithNoRotation];
-        kbWindow.frame = [UIScreen mainScreen].bounds;
-        kbWindow.backgroundColor = [UIColor clearColor];
-        kbWindow.windowLevel = UIWindowLevelAlert + 1000;
-        [MWPassthroughWindow setKeyboardWindow:kbWindow];
-        kbWindow.hidden = [MWPassthroughWindow isSystemOverlaySuppressed];
-    }
-    return kbWindow;
+- (void)mw_detachKeyboard {
+    if (!self.keyboardHostView) return;
+    [MWPassthroughWindow detachKeyboardView:self.keyboardHostView];
+    self.keyboardHostView = nil;
+    self.hostedLayers = nil;
 }
 
 - (void)updateLayers {
@@ -892,21 +875,19 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     id manager = [self.scene layerManager];
     if (![manager respondsToSelector:@selector(layers)]) return;
     NSArray *layers = MWLayerArray([manager layers]);
-    if (!layers.count || ![self.contentView respondsToSelector:@selector(_createHostViewForLayer:)]) return;
+    if (!layers.count) { [self mw_detachKeyboard]; return; }
+    if (![self.contentView respondsToSelector:@selector(_createHostViewForLayer:)]) return;
     // YouTube can publish the same layer list repeatedly while rotating. Rebuilding
     // those hosts briefly blanks the video and can break the touch mapping.
-    if (self.contentView.subviews.count && [layers isEqualToArray:self.hostedLayers]) return;
+    if (self.contentView.subviews.count && [layers isEqualToArray:self.hostedLayers]) {
+        [MWPassthroughWindow updateKeyboardView:self.keyboardHostView orientation:self.layoutOrientation];
+        return;
+    }
 
     for (UIView *sub in [[self.contentView subviews] copy]) {
         [sub removeFromSuperview];
     }
-    // The keyboard host view of the previous layer set is stale now (keyboard closed or replaced).
-    // Leaving it behind in the shared keyboard window keeps a dead layer host alive.
-    if (self.keyboardHostView) {
-        [self.keyboardHostView removeFromSuperview];
-        self.keyboardHostView = nil;
-    }
-
+    [self mw_detachKeyboard];
     self.hostedLayers = nil;
     BOOL complete = YES;
     for (id layer in layers) {
@@ -918,23 +899,18 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
         }
         if (!hostView) { complete = NO; continue; }
 
-        NSString *className = NSStringFromClass([hostView class]);
-
-        if ([className isEqualToString:@"_UIExternalSceneLayerHostView"]) {
-            MWPassthroughWindow *kbWindow = MWKeyboardWindow();
-            for (UIView *sub in [kbWindow.subviews copy]) {
-                [sub removeFromSuperview];
-            }
+        if ([hostView isKindOfClass:NSClassFromString(@"_UIKeyboardLayerHostView")] ||
+            [hostView isKindOfClass:NSClassFromString(@"_UIExternalSceneLayerHostView")]) {
             // UIKit asserts inside -[_UISceneKeyboardProxyLayerForwardingPresentationScene
             // presentationView:didMoveToWindow:] if the keyboard presentation view lands in a window
             // while its proxy scene is mid-update (seen when the keyboard layer is being detached).
             // That exception used to take SpringBoard down (safe mode), so never let it escape.
             @try {
-                [kbWindow addSubview:hostView];
+                [MWPassthroughWindow attachKeyboardView:hostView orientation:self.layoutOrientation];
                 self.keyboardHostView = hostView;
             } @catch (NSException *e) {
                 NSLog(@"[MiniStage] keyboard host view rejected: %@", e);
-                [hostView removeFromSuperview];
+                [MWPassthroughWindow detachKeyboardView:hostView];
                 complete = NO;
             }
         } else {
@@ -956,8 +932,13 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
 
 - (void)mw_bringToFront {
     UIView *host = self.superview;
-    if (!host) return;
+    if (!host || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
     [host bringSubviewToFront:self];
+    // Another window may have replaced this keyboard while its layer list stayed unchanged.
+    if (self.keyboardHostView && !self.keyboardHostView.superview) {
+        [self mw_detachKeyboard];
+        [self updateLayers];
+    }
     [[MWSidebar sharedSidebar] raise];
 }
 
@@ -984,12 +965,6 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     [self mw_followHostOrientation];
     [self mw_applyWindowGeometryAnimated:NO];
 
-    __weak typeof(self) weakSelf = self;
-    self.reassertTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
-        MWWindowView *w = weakSelf;
-        if (!w) { [timer invalidate]; return; }
-        if (w.isOpen && !w.scenePending) [w mw_syncSceneGeometry];
-    }];
     [self mw_bringToFront];
 
     // Opens out of the middle of the sidebar line (see mw_flyToPlace:). The quick fade hides the very first,
@@ -1147,6 +1122,8 @@ static MWPassthroughWindow *MWKeyboardWindow(void) {
     [self mw_bringToFront];
 
     self.isFullscreen = !self.isFullscreen;
+    [self mw_updateRotateButton];
+    [MWPassthroughWindow refreshFullscreenWindowLevel];
     [self mw_applyWindowGeometryAnimated:animated];
 }
 
@@ -1264,6 +1241,8 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
 
     self.activeResize = nil;
     self.isMinimized = YES;
+    [self mw_detachKeyboard];
+    [MWPassthroughWindow refreshFullscreenWindowLevel];
     self.isOpen = NO;
     [self mw_setAppPaused:YES];
 
@@ -1286,11 +1265,12 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
 }
 
 - (void)restoreAnimated:(BOOL)animated {
-    if (!self.isMinimized || self.closing) return;
+    if (!self.isMinimized || self.closing || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
 
     [self mw_clearFlyAnimations];
     self.isMinimized = NO;
     self.isOpen = YES;
+    [MWPassthroughWindow refreshFullscreenWindowLevel];
     [self mw_setAppPaused:NO];
     [self mw_applyWindowGeometryAnimated:NO];
 
@@ -1324,6 +1304,7 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
     if (self.closing) return;
     MWSaveFrame(self.bundleIdentifier, self.videoFullscreen ? self.videoReturnFrame : self.normalFrame);
     self.closing = YES;
+    [self mw_detachKeyboard];
     self.userInteractionEnabled = NO;
 
     // Closes by shrinking and sinking a little while fading out (ease in-out so it neither jerks nor lingers).
@@ -1347,8 +1328,6 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
     self.tornDown = YES;
     self.isOpen = NO;
     [self mw_stopObserving];
-    [self.reassertTimer invalidate];
-    self.reassertTimer = nil;
     // Release assertions
     if (self.foregroundAssertion) {
         if ([self.foregroundAssertion respondsToSelector:@selector(invalidate)])
@@ -1367,8 +1346,7 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
     if (self.scene) [MWSceneHelper setSceneForeground:self.scene foreground:NO];
     [MWPassthroughWindow removeWindowedId:self.bundleIdentifier];
 
-    [self.keyboardHostView removeFromSuperview];
-    self.keyboardHostView = nil;
+    [self mw_detachKeyboard];
 
     // Invalidate the container to prevent dealloc crash
     if ([self.contentView respondsToSelector:@selector(invalidate)]) {
@@ -1381,6 +1359,7 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
 
     [self.contentView removeFromSuperview];
     [self removeFromSuperview];
+    [MWPassthroughWindow refreshFullscreenWindowLevel];
 
     // Closing the window = closing the app, otherwise YouTube / TikTok / Instagram keep playing audio
     // in the background.
