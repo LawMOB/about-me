@@ -59,7 +59,7 @@ static CGFloat MWCornerRadiusValue(void) {
 #define MW_SHADOW_OFFSET_Y  12.0
 
 // ---- Sizing --------------------------------------------------------------------------------
-// Floating windows scale the native display; maximizing resizes the scene to the app area.
+// Both modes keep the entire app scene, including its native bottom tab bar.
 // Leave a margin on each side of a newly opened window.
 #define MW_WINDOW_SIDE_MARGIN 50.0
 #define MW_CURTAIN_MAX 3.5
@@ -69,31 +69,27 @@ static CGFloat MWCornerRadiusValue(void) {
 #define MW_EDGE_IN           6.0
 #define MW_CORNER_HANDLE    44.0
 
-typedef NS_OPTIONS(NSUInteger, MWEdge) {
-    MWEdgeNone   = 0,
-    MWEdgeLeft   = 1 << 0,
-    MWEdgeRight  = 1 << 1,
-    MWEdgeTop    = 1 << 2,
-    MWEdgeBottom = 1 << 3,
+typedef NS_ENUM(NSUInteger, MWGrip) {
+    MWBottomLeft, MWBottomCenter, MWBottomRight
 };
 
 #pragma mark - Small helper views
 
 @interface MWResizeHandle : UIView
-@property (nonatomic, readonly) MWEdge edges;
-- (instancetype)initWithEdges:(MWEdge)edges;
+@property (nonatomic, readonly) MWGrip grip;
+- (instancetype)initWithGrip:(MWGrip)grip;
 - (void)updateGrip;
 @end
 
 @implementation MWResizeHandle
 + (Class)layerClass { return CAShapeLayer.class; }
 
-- (instancetype)initWithEdges:(MWEdge)edges {
+- (instancetype)initWithGrip:(MWGrip)grip {
     self = [super initWithFrame:CGRectZero];
     if (!self) return nil;
-    _edges = edges;
+    _grip = grip;
     MWMakeTouchable(self);
-    if ((edges & (MWEdgeLeft | MWEdgeRight)) && (edges & (MWEdgeTop | MWEdgeBottom))) {
+    if (grip != MWBottomCenter) {
         CAShapeLayer *line = (CAShapeLayer *)self.layer;
         line.fillColor = NULL;
         line.strokeColor = UIColor.whiteColor.CGColor;
@@ -110,10 +106,8 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 - (void)updateGrip {
     CAShapeLayer *line = (CAShapeLayer *)self.layer;
-    if (!line.strokeColor) return;
-    if (_edges & MWEdgeTop) { line.path = NULL; line.strokeColor = UIColor.clearColor.CGColor; return; }
-    line.strokeColor = UIColor.whiteColor.CGColor;
-    // Draw the lower left grip once per radius change and mirror it for the other corners.
+    if (_grip == MWBottomCenter) return;
+    // Mirror the stroke for the lower right corner.
     CGFloat inset = MW_EDGE_OUT + 3.5, tip = MW_CORNER_HANDLE - 2.0;
     CGFloat radius = MIN(tip - inset, MAX(9.0, MW_CORNER_RADIUS - 3.5));
     UIBezierPath *path = [UIBezierPath bezierPath];
@@ -122,19 +116,18 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
     [path addArcWithCenter:CGPointMake(inset + radius, inset + radius) radius:radius
                 startAngle:-M_PI_2 endAngle:-M_PI clockwise:NO];
     [path addLineToPoint:CGPointMake(inset, tip)];
-    BOOL right = (_edges & MWEdgeRight) != 0, bottom = (_edges & MWEdgeBottom) != 0;
-    [path applyTransform:CGAffineTransformMake(right ? -1 : 1, 0, 0, bottom ? -1 : 1,
-                                              right ? MW_CORNER_HANDLE : 0, bottom ? MW_CORNER_HANDLE : 0)];
+    BOOL right = _grip == MWBottomRight;
+    [path applyTransform:CGAffineTransformMake(right ? -1 : 1, 0, 0, -1,
+                                              right ? MW_CORNER_HANDLE : 0, MW_CORNER_HANDLE)];
     line.path = path.CGPath;
 }
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (![super pointInside:point withEvent:event]) return NO;
-    if (!((CAShapeLayer *)self.layer).strokeColor) return YES;
-    // Keep the inside of the bend available to title buttons and app controls.
-    CGFloat x = (_edges & MWEdgeRight ? CGRectGetMaxX(self.bounds) - point.x : point.x) - MW_EDGE_OUT;
-    CGFloat y = (_edges & MWEdgeBottom ? CGRectGetMaxY(self.bounds) - point.y : point.y) - MW_EDGE_OUT;
-    return x <= 14.0 || y <= (_edges & MWEdgeTop ? 9.0 : 14.0);
+    if (_grip == MWBottomCenter) return YES;
+    CGFloat x = (_grip == MWBottomRight ? CGRectGetMaxX(self.bounds) - point.x : point.x) - MW_EDGE_OUT;
+    CGFloat y = CGRectGetMaxY(self.bounds) - point.y - MW_EDGE_OUT;
+    return x <= 14.0 || y <= 14.0;
 }
 @end
 
@@ -197,7 +190,6 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
 @property (nonatomic) UIInterfaceOrientation requestedOrientation;
 @property (nonatomic) UIInterfaceOrientation layoutOrientation;
 @property (nonatomic) CGSize layoutSceneSize;   // fixed display coordinates, paired with layoutOrientation
-@property (nonatomic) CGSize declinedSceneSize; // avoid retrying a rejected fullscreen size on each tick
 @property (nonatomic) UIInterfaceOrientationMask declaredMask;
 @property (nonatomic) UIInterfaceOrientationMask supportedMask;
 @property (nonatomic) BOOL observingScene;
@@ -210,6 +202,7 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
 
 @property (nonatomic) NSUInteger sceneToken;
 @property (nonatomic) BOOL scenePending;
+@property (nonatomic) CGRect fixedSceneFrame;   // frame retained by a scene that declined the display bounds
 @property (nonatomic) BOOL hasSavedFrame;
 @property (nonatomic, strong) UIView *curtain;
 @property (nonatomic) BOOL curtainDropped;
@@ -332,13 +325,8 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
 
     // Resize handles sit above everything so they win hit-testing against the (remote) app content
     NSMutableArray *handles = [NSMutableArray array];
-    MWEdge masks[8] = {
-        MWEdgeLeft, MWEdgeRight, MWEdgeTop, MWEdgeBottom,
-        MWEdgeLeft | MWEdgeTop, MWEdgeRight | MWEdgeTop,
-        MWEdgeLeft | MWEdgeBottom, MWEdgeRight | MWEdgeBottom
-    };
-    for (int i = 0; i < 8; i++) {
-        MWResizeHandle *h = [[MWResizeHandle alloc] initWithEdges:masks[i]];
+    for (MWGrip grip = MWBottomLeft; grip <= MWBottomRight; grip++) {
+        MWResizeHandle *h = [[MWResizeHandle alloc] initWithGrip:grip];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(resizePanAction:)];
         pan.maximumNumberOfTouches = 1;
         [h addGestureRecognizer:pan];
@@ -546,8 +534,7 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
     CGRect safeBounds = UIEdgeInsetsInsetRect(self.superview.bounds, insets);
     CGRect frame = self.isFullscreen ? MWMaximizedFrame(self.superview.bounds, insets.top, insets.bottom)
                                      : MWFitFrame(self.normalFrame, safeBounds);
-    // Commit the destination, never the previous frame or a transient animation size.
-    [self mw_syncSceneGeometryForViewport:MWAppViewport(frame.size)];
+    [self mw_syncSceneGeometry];
     [MWPassthroughWindow updateKeyboardView:self.keyboardHostView orientation:self.layoutOrientation];
     void (^changes)(void) = ^{
         self.frame = frame;
@@ -668,9 +655,13 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
 #pragma mark - Layout
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.isFullscreen) return [super pointInside:point withEvent:event];
-    // include the outer resize margin
-    return CGRectContainsPoint(CGRectInset(self.bounds, -MW_EDGE_OUT, -MW_EDGE_OUT), point);
+    if ([super pointInside:point withEvent:event]) return YES;
+    if (self.isFullscreen) return NO;
+    // No invisible strip above or along the sides that can swallow taps.
+    for (MWResizeHandle *handle in self.handles) {
+        if (!handle.hidden && CGRectContainsPoint(handle.frame, point)) return YES;
+    }
+    return NO;
 }
 
 - (void)layoutSubviews {
@@ -756,24 +747,10 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
 
     for (MWResizeHandle *hd in self.handles) {
         hd.hidden = self.isFullscreen;
-        switch (hd.edges) {
-            case MWEdgeLeft:
-                hd.frame = CGRectMake(-o, cornerReach, o + i, MAX(0, h - 2 * cornerReach)); break;
-            case MWEdgeRight:
-                hd.frame = CGRectMake(w - i, cornerReach, o + i, MAX(0, h - 2 * cornerReach)); break;
-            case MWEdgeTop:
-                hd.frame = CGRectMake(cornerReach, -o, MAX(0, w - 2 * cornerReach), o + i); break;
-            case MWEdgeBottom:
-                hd.frame = CGRectMake(cornerReach, h - i, MAX(0, w - 2 * cornerReach), o + i); break;
-            case (MWEdgeLeft | MWEdgeTop):
-                hd.frame = CGRectMake(-o, -o, c, c); break;
-            case (MWEdgeRight | MWEdgeTop):
-                hd.frame = CGRectMake(w - cornerReach, -o, c, c); break;
-            case (MWEdgeLeft | MWEdgeBottom):
-                hd.frame = CGRectMake(-o, h - cornerReach, c, c); break;
-            case (MWEdgeRight | MWEdgeBottom):
-                hd.frame = CGRectMake(w - cornerReach, h - cornerReach, c, c); break;
-            default: break;
+        if (hd.grip == MWBottomCenter) {
+            hd.frame = CGRectMake(cornerReach, h - i, MAX(0, w - 2 * cornerReach), o + i);
+        } else {
+            hd.frame = CGRectMake(hd.grip == MWBottomLeft ? -o : w - cornerReach, h - cornerReach, c, c);
         }
     }
 }
@@ -813,24 +790,22 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
     [self setNeedsLayout];
 }
 
-// Resize the scene only at mode/orientation boundaries. Dragging a floating
-// window still scales its wrapper without a FrontBoard transaction per frame.
-- (void)mw_syncSceneGeometryForViewport:(CGSize)viewport {
+// Keep the complete native source in both modes. Only the wrapper changes
+// size when pressing green, so even a fixed-height app keeps its bottom row.
+- (void)mw_syncSceneGeometry {
     if (!self.scene || self.closing || self.isMinimized) return;
     MWSceneGeometry current = MWReadGeometry(self.scene);
     MWSceneGeometry next = current;
     next.orientation = self.requestedOrientation ?: self.layoutOrientation;
     if (self.requestedOrientation) next.device = (UIDeviceOrientation)next.orientation;
-    CGRect display = UIScreen.mainScreen.fixedCoordinateSpace.bounds;
-    CGSize target = MWTargetSceneSize(display.size, viewport, self.isFullscreen,
-                                      UIInterfaceOrientationIsLandscape(next.orientation));
-    next.frame = (CGRect){ display.origin, target };
-    if (!self.isFullscreen || !CGSizeEqualToSize(target, self.declinedSceneSize)) {
-        self.declinedSceneSize = CGSizeZero;
-    } else {
+    next.frame = UIScreen.mainScreen.fixedCoordinateSpace.bounds;
+    // Don't repeat a rejected resize on every keep-alive. Retry after a
+    // rotation or when the app reports a different frame.
+    if (next.orientation == current.orientation && CGRectEqualToRect(current.frame, self.fixedSceneFrame)) {
         next.frame = current.frame;
+    } else {
+        self.fixedSceneFrame = CGRectZero;
     }
-    // Two quick presses of green change size without changing orientation.
     if (self.scenePending && self.layoutOrientation == next.orientation &&
         CGSizeEqualToSize(self.layoutSceneSize, next.frame.size)) return;
 
@@ -849,14 +824,10 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
         MWWindowView *w = weakSelf;
         if (!w || token != w.sceneToken || !w.scenePending || w.closing) return;
         w.scenePending = NO;
-        if (w.isFullscreen && !w.isMinimized) {
-            // Some apps retain a fixed render size. Use the accepted bounds
-            // for touch mapping and scaling, without a retry loop every second.
-            MWSceneGeometry actual = MWReadGeometry(w.scene);
-            if (!CGSizeEqualToSize(actual.frame.size, next.frame.size)) {
-                w.declinedSceneSize = target;
-                [w mw_useSceneGeometry:actual];
-            }
+        MWSceneGeometry actual = MWReadGeometry(w.scene);
+        if (!CGRectEqualToRect(actual.frame, next.frame)) {
+            w.fixedSceneFrame = actual.frame;
+            [w mw_useSceneGeometry:actual];
         }
         [MWPassthroughWindow updateKeyboardView:w.keyboardHostView orientation:w.layoutOrientation];
         if (w.isOpen && w.contentView.subviews.count) [w mw_dropCurtain];
@@ -867,7 +838,7 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 750 * NSEC_PER_MSEC), dispatch_get_main_queue(), settled);
     } else {
         self.scenePending = NO;
-        if (self.isFullscreen) self.declinedSceneSize = target;
+        if (!CGRectEqualToRect(current.frame, next.frame)) self.fixedSceneFrame = current.frame;
         [self mw_useSceneGeometry:current];
         NSLog(@"[MiniStage] Scene update failed for %@", self.bundleIdentifier);
     }
@@ -876,7 +847,7 @@ static NSString *const MWWindowMotionKey = @"mw.windowMotion";
 // Reuse the keep-alive tick; a second timer per scene just wakes SpringBoard.
 - (void)mw_maintainScene {
     if (self.closing || !self.scene || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
-    if (self.isOpen && !self.scenePending) [self mw_syncSceneGeometryForViewport:self.mainView.bounds.size];
+    if (self.isOpen && !self.scenePending) [self mw_syncSceneGeometry];
     if (!self.scenePending) [MWSceneHelper setSceneForeground:self.scene foreground:YES];
 }
 
@@ -1074,37 +1045,27 @@ static NSArray *MWLayerArray(id collection) {
     if (gesture.state == UIGestureRecognizerStateRecognized) [self toggleFullscreenAnimated:YES];
 }
 
-#pragma mark - Resize (8 handles)
+#pragma mark - Bottom resize grips
 
-// Resizing = scaling: whichever edge / corner is dragged, the window keeps the screen's shape and the
-// opposite edge (or corner) stays where it is.
-- (CGRect)mw_frameByResizing:(CGRect)start edges:(MWEdge)edges translation:(CGPoint)t {
-    CGRect hb = [self mw_safeBounds];
-    CGFloat th = MW_TITLEBAR_H;
-    CGFloat A = [self mw_contentAspect];
-
-    BOOL horiz = (edges & (MWEdgeLeft | MWEdgeRight)) != 0;
-    BOOL vert = (edges & (MWEdgeTop | MWEdgeBottom)) != 0;
-    CGFloat dx = (edges & MWEdgeLeft) ? -t.x : t.x;
-    CGFloat dy = (edges & MWEdgeTop) ? -t.y : t.y;
-    CGFloat delta = (horiz && vert) ? MWCornerWidthDelta(dx, dy, A) : (horiz ? dx : dy * A);
-    CGFloat newW = start.size.width + delta;
-
-    CGFloat minW = MAX(MW_MIN_WINDOW_W, (MW_MIN_WINDOW_H - th) * A);
-    CGFloat availW = (edges & MWEdgeLeft) ? CGRectGetMaxX(start) - CGRectGetMinX(hb)
-                                          : CGRectGetMaxX(hb) - CGRectGetMinX(start);
-    CGFloat availH = (edges & MWEdgeTop) ? CGRectGetMaxY(start) - CGRectGetMinY(hb)
-                                         : CGRectGetMaxY(hb) - CGRectGetMinY(start);
-    CGFloat maxW = MAX(minW, MIN(availW, (availH - th) * A));
-    newW = round(MAX(minW, MIN(newW, maxW)));
-    // Rounding width up on a tall window can send the opposite corner past
-    // the safe area by a point. Keep the last whole width that still fits.
-    if (th + round(newW / A) > availH) newW = MAX(round(minW), floor(maxW));
-    CGFloat newH = th + round(newW / A);
-
-    CGFloat left = (edges & MWEdgeLeft) ? CGRectGetMaxX(start) - newW : CGRectGetMinX(start);
-    CGFloat top  = (edges & MWEdgeTop)  ? CGRectGetMaxY(start) - newH : CGRectGetMinY(start);
-    return MWFitFrame(CGRectMake(left, top, newW, newH), hb);
+- (CGRect)mw_frameByResizing:(CGRect)start grip:(MWGrip)grip translation:(CGPoint)t {
+    CGRect safe = [self mw_safeBounds];
+    CGFloat aspect = [self mw_contentAspect];
+    BOOL middle = grip == MWBottomCenter;
+    BOOL left = grip == MWBottomLeft;
+    CGFloat delta = middle ? t.y * aspect : MWCornerWidthDelta(left ? -t.x : t.x, t.y, aspect);
+    CGFloat minW = MAX(MW_MIN_WINDOW_W, (MW_MIN_WINDOW_H - MW_TITLEBAR_H) * aspect);
+    CGFloat availW = left ? CGRectGetMaxX(start) - CGRectGetMinX(safe) : CGRectGetMaxX(safe) - CGRectGetMinX(start);
+    if (middle) {
+        CGFloat center = CGRectGetMidX(start);
+        availW = 2 * MIN(center - CGRectGetMinX(safe), CGRectGetMaxX(safe) - center);
+    }
+    CGFloat availH = CGRectGetMaxY(safe) - CGRectGetMinY(start) - MW_TITLEBAR_H;
+    CGFloat maxW = MAX(minW, MIN(availW, availH * aspect));
+    CGFloat width = round(MAX(minW, MIN(start.size.width + delta, maxW)));
+    if (round(width / aspect) > availH) width = MAX(round(minW), floor(maxW));
+    CGFloat x = left ? CGRectGetMaxX(start) - width : CGRectGetMinX(start);
+    if (middle) x = CGRectGetMidX(start) - width / 2;
+    return MWFitFrame(CGRectMake(x, start.origin.y, width, MW_TITLEBAR_H + round(width / aspect)), safe);
 }
 
 - (void)resizePanAction:(UIPanGestureRecognizer *)gesture {
@@ -1126,7 +1087,7 @@ static NSArray *MWLayerArray(id collection) {
         state == UIGestureRecognizerStateEnded) {
         MWResizeHandle *handle = (MWResizeHandle *)gesture.view;
         CGPoint t = [gesture translationInView:self.superview];
-        self.frame = [self mw_frameByResizing:self.resizeStartFrame edges:handle.edges translation:t];
+        self.frame = [self mw_frameByResizing:self.resizeStartFrame grip:handle.grip translation:t];
     }
     if (state == UIGestureRecognizerStateEnded || state == UIGestureRecognizerStateCancelled ||
         state == UIGestureRecognizerStateFailed) {
@@ -1202,31 +1163,33 @@ static CASpringAnimation *MWWindowArrival(CATransform3D start, BOOL fullscreen) 
     return spring;
 }
 
-static CAKeyframeAnimation *MWWindowDeparture(CATransform3D start, CATransform3D end, BOOL minimize) {
-    CATransform3D mid;
-    if (minimize) {
-        // Take a shallow arc towards either edge, folding the width slightly ahead of the height.
-        CGFloat dx = end.m41 - start.m41, dy = end.m42 - start.m42;
-        CGFloat lift = MIN(20.0, fabs(dx) * 0.10);
-        mid = MWWindowPose(start.m41 + dx * 0.28, start.m42 + dy * 0.28 - lift,
-                           start.m11 + (end.m11 - start.m11) * 0.36,
-                           start.m22 + (end.m22 - start.m22) * 0.28);
-    } else {
-        // Lift by a few points before dropping away, even if the tap interrupted a launch.
-        mid = MWWindowPose(start.m41, start.m42 - 4, start.m11 * 0.97, start.m22 * 0.97);
-    }
+static CABasicAnimation *MWWindowDismissal(CATransform3D start) {
+    // One continuous curve, without a direction change or a pause before the fade.
+    CATransform3D end = MWWindowPose(start.m41, start.m42 + 16, start.m11 * 0.76, start.m22 * 0.76);
+    CABasicAnimation *shrink = [CABasicAnimation animationWithKeyPath:@"transform"];
+    shrink.fromValue = [NSValue valueWithCATransform3D:start];
+    shrink.toValue = [NSValue valueWithCATransform3D:end];
+    shrink.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.32 :0.0 :0.22 :1.0];
+    shrink.duration = 0.30;
+    return shrink;
+}
+
+static CAKeyframeAnimation *MWWindowFold(CATransform3D start, CATransform3D end) {
+    // Take a shallow arc towards either edge, folding the width slightly ahead of the height.
+    CGFloat dx = end.m41 - start.m41, dy = end.m42 - start.m42;
+    CGFloat lift = MIN(20.0, fabs(dx) * 0.10);
+    CATransform3D mid = MWWindowPose(start.m41 + dx * 0.28, start.m42 + dy * 0.28 - lift,
+                                    start.m11 + (end.m11 - start.m11) * 0.36,
+                                    start.m22 + (end.m22 - start.m22) * 0.28);
     CAKeyframeAnimation *flight = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
     flight.values = @[[NSValue valueWithCATransform3D:start], [NSValue valueWithCATransform3D:mid],
                       [NSValue valueWithCATransform3D:end]];
-    flight.keyTimes = @[@0, minimize ? @0.40 : @0.24, @1];
-    flight.timingFunctions = minimize ? @[
+    flight.keyTimes = @[@0, @0.40, @1];
+    flight.timingFunctions = @[
         [CAMediaTimingFunction functionWithControlPoints:0.34 :0.0 :0.68 :0.35],
         [CAMediaTimingFunction functionWithControlPoints:0.34 :0.41 :0.28 :1.0]
-    ] : @[
-        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
-        [CAMediaTimingFunction functionWithControlPoints:0.32 :0.0 :0.50 :1.0]
     ];
-    flight.duration = minimize ? 0.36 : 0.25;
+    flight.duration = 0.36;
     return flight;
 }
 
@@ -1261,10 +1224,10 @@ static CAKeyframeAnimation *MWWindowDeparture(CATransform3D start, CATransform3D
     if (move && entering) {
         if (!visible) start = [self mw_poseAtRect:origin];
         travel = MWWindowArrival(start, self.isFullscreen);
+    } else if (move && minimizing) {
+        travel = MWWindowFold(start, [self mw_poseAtRect:sidebar.minimizeRect]);
     } else if (move) {
-        CATransform3D end = minimizing ? [self mw_poseAtRect:sidebar.minimizeRect]
-            : MWWindowPose(start.m41, start.m42 + 22, start.m11 * 0.74, start.m22 * 0.74);
-        travel = MWWindowDeparture(start, end, minimizing);
+        travel = MWWindowDismissal(start);
     }
 
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
@@ -1274,7 +1237,10 @@ static CAKeyframeAnimation *MWWindowDeparture(CATransform3D start, CATransform3D
                                                                           : kCAMediaTimingFunctionEaseIn)];
     fade.duration = 0.14;
     if (move && !entering) {
-        fade.beginTime = travel.duration * (minimizing ? 0.60 : 0.18);
+        if (!minimizing) {
+            fade.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.33 :0.0 :0.45 :1.0];
+        }
+        fade.beginTime = minimizing ? travel.duration * 0.60 : 0;
         fade.duration = travel.duration - fade.beginTime;
         fade.fillMode = kCAFillModeBackwards;
     }
