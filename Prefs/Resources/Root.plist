@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Swipe the line inward to open or restore an app. The line follows the screen edge in portrait and landscape.</string>
+			<string>Swipe inward to open the sidebar. With Hold to Move on, hold the line and drag up or down. Drag past the middle of the screen to switch sides.</string>
 			<key>label</key>
 			<string>Edge sidebar</string>
 		</dict>
@@ -25,6 +25,20 @@
 			<string>sidebarEnabled</string>
 			<key>label</key>
 			<string>Enable edge sidebar</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.ministage/prefschanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.ministage</string>
+			<key>key</key>
+			<string>sidebarHoldToMove</string>
+			<key>label</key>
+			<string>Hold to Move</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>
