@@ -20,22 +20,12 @@
 static NSUInteger MWWatchEvent;
 static NSUInteger MWPlayerCheckEvent;
 static void MWPublishFullscreen(BOOL fullscreen) {
+    ++MWPlayerCheckEvent; // a watch callback supersedes pending player probes
     // A player transition can publish several intermediate layouts. Only send
     // the last state of a burst, without delaying ordinary taps noticeably.
     NSUInteger event = ++MWWatchEvent;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 32 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (event == MWWatchEvent) notify_post(fullscreen ? MW_YOUTUBE_ENTER : MW_YOUTUBE_EXIT);
-    });
-}
-
-static void MWPublishFullscreenOrientation(UIInterfaceOrientation orientation) {
-    if (!UIInterfaceOrientationIsLandscape(orientation)) return;
-    NSUInteger event = ++MWWatchEvent;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 32 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (event == MWWatchEvent) {
-            notify_post(orientation == UIInterfaceOrientationLandscapeLeft ? MW_YOUTUBE_ENTER_LEFT
-                                                                          : MW_YOUTUBE_ENTER_RIGHT);
-        }
     });
 }
 
@@ -87,18 +77,9 @@ static BOOL MWPlayerFullscreen(YTPlayerViewController *player, BOOL *value) {
         dispatch_async(dispatch_get_main_queue(), check);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), check);
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        BOOL after = NO;
-        if (event != MWPlayerCheckEvent || !MWPlayerFullscreen(weakPlayer, &after)) return;
-        if (!publishedState && (!known || before != after)) {
-            publishedState = YES;
-            MWPublishFullscreen(after);
-        }
-        if (after) {
-            UIWindowScene *scene = weakPlayer.viewIfLoaded.window.windowScene;
-            MWPublishFullscreenOrientation(scene.interfaceOrientation);
-        }
-    });
+    // Only publish entry/exit. A late scene orientation is often the result
+    // of the transition itself, not a second request to flip the video.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), check);
 }
 %end
 %end
