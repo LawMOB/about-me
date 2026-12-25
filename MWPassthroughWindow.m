@@ -1,14 +1,15 @@
 #import "MWPassthroughWindow.h"
 #import "MWWindowView.h"
+#import "MWWindowLayout.h"
 #import "MWDock.h"
 #import "MWSidebar.h"
 
 static MWPassthroughWindow *_sharedInstance = nil;
 static NSMutableArray *_windowedIDs = nil;
 static MWPassthroughWindow *_keyboardWindow = nil;
-static BOOL _systemOverlaySuppressed = NO;
-static BOOL _sharedWindowWasHidden = YES;
-static BOOL _keyboardWindowWasHidden = YES;
+static __weak UIView *_keyboardView;
+static MWPresentation _presentation = MWLocked; // start hidden until the initial lock check
+static UIWindowLevel _panelLevel;
 
 @implementation MWPassthroughView
 
@@ -19,7 +20,7 @@ static BOOL _keyboardWindowWasHidden = YES;
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    [MWPassthroughWindow notifyHostBoundsChanged];
+    if (self == _sharedInstance.rootViewController.viewIfLoaded) [MWPassthroughWindow notifyHostBoundsChanged];
 }
 
 @end
@@ -57,6 +58,7 @@ static CGAffineTransform MWOrientationTransform(UIInterfaceOrientation orientati
 @implementation MWPassthroughWindow {
     MWPassthroughView *_rotatingHost;
     UIInterfaceOrientation _phoneOrientation;
+    BOOL _observingDevice;
 }
 
 + (void)initialize {
@@ -71,54 +73,54 @@ static CGAffineTransform MWOrientationTransform(UIInterfaceOrientation orientati
 
 + (void)setSharedInstance:(MWPassthroughWindow *)instance {
     _sharedInstance = instance;
+    instance.hidden = _presentation == MWLocked;
+    instance.userInteractionEnabled = _presentation == MWInteractive;
     [instance mw_layoutPhoneHost];
-    if (_systemOverlaySuppressed) {
-        // A newly installed host is normally visible once SpringBoard finishes setup.
-        _sharedWindowWasHidden = NO;
-        instance.hidden = YES;
-    }
 }
 
-+ (MWPassthroughWindow *)keyboardWindow {
-    return _keyboardWindow;
-}
-
-+ (void)setKeyboardWindow:(MWPassthroughWindow *)window {
-    _keyboardWindow = window;
-    if (_systemOverlaySuppressed && window) {
-        // Keyboard windows are created visible by the layer host. Restore that
-        // baseline if creation races with the start of a system overlay.
-        _keyboardWindowWasHidden = NO;
-        window.hidden = YES;
++ (void)refreshFullscreenWindowLevel {
+    UIWindow *window = _sharedInstance;
+    if (!window) return;
+    UIWindowLevel level = UIWindowLevelAlert - 1;
+    if (_presentation != MWInteractive) {
+        // Keep the scene attached, below even a panel with a custom level.
+        level = MIN(UIWindowLevelNormal + 1, _panelLevel - 1);
+    } else {
+        for (UIView *view in [self hostView].subviews) {
+            if (![view isKindOfClass:MWWindowView.class]) continue;
+            MWWindowView *app = (MWWindowView *)view;
+            if (app.isOpen && app.isFullscreen && !app.isMinimized) {
+                level = UIWindowLevelStatusBar - 1;
+                break;
+            }
+        }
     }
+    if (window.windowLevel != level) window.windowLevel = level;
 }
 
 + (BOOL)isSystemOverlaySuppressed {
-    return _systemOverlaySuppressed;
+    return _presentation != MWInteractive;
 }
 
-+ (void)setSystemOverlaySuppressed:(BOOL)suppressed {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self setSystemOverlaySuppressed:suppressed]; });
-        return;
++ (void)setScreenLocked:(BOOL)locked coverSheet:(BOOL)cover controlCenter:(BOOL)control
+       belowWindowLevel:(UIWindowLevel)level {
+    MWPresentation next = MWPresentationForSurfaces(_presentation, locked, cover, control);
+    if (next == _presentation && (next != MWBehindPanel || level == _panelLevel)) return;
+    BOOL wasBlocked = [self isSystemOverlaySuppressed];
+    _presentation = next;
+    _panelLevel = level;
+    BOOL blocked = [self isSystemOverlaySuppressed];
+    _sharedInstance.userInteractionEnabled = !blocked;
+    _keyboardWindow.userInteractionEnabled = !blocked;
+    if (blocked) _keyboardWindow.hidden = YES;
+    if (next == MWLocked) _sharedInstance.hidden = YES;
+    [self refreshFullscreenWindowLevel];
+    if (next != MWLocked) _sharedInstance.hidden = NO;
+    if (blocked != wasBlocked) [[MWSidebar sharedSidebar] systemOverlayVisibilityDidChange];
+    if (!blocked) {
+        [_keyboardWindow mw_layoutPhoneHost];
+        _keyboardWindow.hidden = !_keyboardView.superview;
     }
-    if (_systemOverlaySuppressed == suppressed) return;
-    _systemOverlaySuppressed = suppressed;
-
-    if (suppressed) {
-        if (_sharedInstance) {
-            _sharedWindowWasHidden = _sharedInstance.hidden;
-            _sharedInstance.hidden = YES;
-        }
-        if (_keyboardWindow) {
-            _keyboardWindowWasHidden = _keyboardWindow.hidden;
-            _keyboardWindow.hidden = YES;
-        }
-    } else {
-        if (_sharedInstance) _sharedInstance.hidden = _sharedWindowWasHidden;
-        if (_keyboardWindow) _keyboardWindow.hidden = _keyboardWindowWasHidden;
-    }
-    [[MWSidebar sharedSidebar] systemOverlayVisibilityDidChange];
 }
 
 - (instancetype)init {
@@ -135,6 +137,7 @@ static CGAffineTransform MWOrientationTransform(UIInterfaceOrientation orientati
         [self addSubview:_rotatingHost];
         UIDevice *device = UIDevice.currentDevice;
         [device beginGeneratingDeviceOrientationNotifications];
+        _observingDevice = YES;
         _phoneOrientation = MWPhoneOrientation(device.orientation, scene.interfaceOrientation);
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(deviceOrientationDidChange:)
@@ -144,35 +147,47 @@ static CGAffineTransform MWOrientationTransform(UIInterfaceOrientation orientati
     return self;
 }
 
-- (instancetype)initWithNoRotation {
+- (instancetype)initForKeyboard {
     UIWindowScene *scene = _sharedInstance.windowScene ?: MWMainWindowScene();
-
-    if (scene) {
-        self = [super initWithWindowScene:scene];
-    } else {
-        self = [super initWithFrame:[UIScreen mainScreen].bounds];
-    }
-
+    if (scene) self = [super initWithWindowScene:scene];
+    else self = [super initWithFrame:UIScreen.mainScreen.bounds];
     if (self) {
-        if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
-            UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
-            if (@available(iOS 13.0, *)) {
-                UIWindowScene *ws = self.windowScene;
-                if (ws) orientation = ws.interfaceOrientation;
-            }
-
-            CGFloat angle = 0;
-            switch (orientation) {
-                case UIInterfaceOrientationPortrait: angle = 0; break;
-                case UIInterfaceOrientationLandscapeRight: angle = 270 * M_PI / 180.0; break;
-                case UIInterfaceOrientationLandscapeLeft: angle = 90 * M_PI / 180.0; break;
-                default: break;
-            }
-            self.transform = CGAffineTransformMakeRotation(angle);
-            self.frame = [UIScreen mainScreen].bounds;
-        }
+        self.frame = _sharedInstance.frame;
+        self.backgroundColor = UIColor.clearColor;
+        self.windowLevel = UIWindowLevelAlert + 1000;
+        _rotatingHost = [[MWPassthroughView alloc] initWithFrame:self.bounds];
+        [self addSubview:_rotatingHost];
     }
     return self;
+}
+
++ (void)attachKeyboardView:(UIView *)view orientation:(UIInterfaceOrientation)orientation {
+    if (!view) return;
+    if (!_keyboardWindow) _keyboardWindow = [[self alloc] initForKeyboard];
+    if (!_keyboardWindow) return;
+    if (_keyboardView != view) [self detachKeyboardView:_keyboardView];
+    _keyboardView = view;
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self updateKeyboardView:view orientation:orientation];
+    [_keyboardWindow->_rotatingHost addSubview:view];
+    _keyboardWindow.userInteractionEnabled = ![self isSystemOverlaySuppressed];
+    _keyboardWindow.hidden = [self isSystemOverlaySuppressed];
+}
+
++ (void)updateKeyboardView:(UIView *)view orientation:(UIInterfaceOrientation)orientation {
+    // Only the currently mounted keyboard can change the shared window.
+    if (!view || view != _keyboardView || !_keyboardWindow) return;
+    UIInterfaceOrientation host = [self hostOrientation];
+    _keyboardWindow->_phoneOrientation = UIInterfaceOrientationIsLandscape(host) ? host : (orientation ?: host);
+    [_keyboardWindow mw_layoutPhoneHost];
+}
+
++ (void)detachKeyboardView:(UIView *)view {
+    if (!view) return;
+    [view removeFromSuperview];
+    if (view != _keyboardView) return;
+    _keyboardView = nil;
+    _keyboardWindow.hidden = YES;
 }
 
 // Same trick PullOver Pro uses: a secure context is routed touches ahead of the foreground app,
@@ -180,12 +195,13 @@ static CGAffineTransform MWOrientationTransform(UIInterfaceOrientation orientati
 - (BOOL)_shouldCreateContextAsSecure { return YES; }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (_presentation != MWInteractive) return nil;
     UIView *view = [super hitTest:point withEvent:event];
     return (view == self) ? nil : view;
 }
 
 - (void)dealloc {
-    if (_rotatingHost) {
+    if (_observingDevice) {
         [[NSNotificationCenter defaultCenter] removeObserver:self];
         [UIDevice.currentDevice endGeneratingDeviceOrientationNotifications];
     }
@@ -203,13 +219,19 @@ static CGAffineTransform MWOrientationTransform(UIInterfaceOrientation orientati
     _rotatingHost.bounds = (CGRect){ CGPointZero, size };
     _rotatingHost.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
     _rotatingHost.transform = rotation;
+    if (self == _keyboardWindow) {
+        UIView *keyboard = _keyboardView;
+        if (keyboard && !CGRectEqualToRect(keyboard.frame, _rotatingHost.bounds)) {
+            keyboard.frame = _rotatingHost.bounds;
+            [keyboard setNeedsLayout];
+        }
+    }
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    if (self != _sharedInstance) return; // exclude the keyboard window
     [self mw_layoutPhoneHost];
-    [MWPassthroughWindow notifyHostBoundsChanged];
+    if (self == _sharedInstance) [MWPassthroughWindow notifyHostBoundsChanged];
 }
 
 - (void)safeAreaInsetsDidChange {
@@ -277,26 +299,27 @@ static CGAffineTransform MWOrientationTransform(UIInterfaceOrientation orientati
 // still in the middle of their own update. Rebuilding host views right there (and several times in a
 // row, e.g. when the keyboard opens/closes) tears views down underneath the container, so defer to the
 // next run loop turn and coalesce bursts into a single rebuild.
-+ (void)notifyUpdateLayers {
-    static BOOL pending = NO;                       // main thread only
-
-    void (^schedule)(void) = ^{
-        if (pending) return;
-        pending = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            pending = NO;
-            UIView *rootView = [MWPassthroughWindow hostView];
-            if (!rootView) return;
-            for (UIView *subview in [rootView.subviews copy]) {
-                if ([subview isKindOfClass:[MWWindowView class]]) {
-                    [(MWWindowView *)subview updateLayers];
-                }
-            }
-        });
-    };
-
-    if ([NSThread isMainThread]) schedule();
-    else dispatch_async(dispatch_get_main_queue(), schedule);
++ (void)notifyUpdateLayersForManager:(id)manager {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self notifyUpdateLayersForManager:manager]; });
+        return;
+    }
+    if (!manager || !_windowedIDs.count) return;
+    static NSMutableSet *pending;
+    if (!pending) pending = [NSMutableSet set];
+    BOOL scheduled = pending.count != 0;
+    [pending addObject:manager];
+    if (scheduled) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        NSSet *changed = pending;
+        pending = nil;
+        for (UIView *view in [self hostView].subviews) {
+            if (![view isKindOfClass:MWWindowView.class]) continue;
+            MWWindowView *app = (MWWindowView *)view;
+            if (app.isOpen && [app.scene respondsToSelector:@selector(layerManager)] &&
+                [changed containsObject:app.scene.layerManager]) [app updateLayers];
+        }
+    });
 }
 
 + (MWWindowView *)windowViewForBundleID:(NSString *)bundleID {
