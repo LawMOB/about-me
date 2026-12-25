@@ -47,19 +47,49 @@ int main(void) {
     assert(MWCornerWidthDelta(-40, -20, 2) == -40);
     assert(MWCornerWidthDelta(20, 40, 0.5) == 20);
 
-    // Fullscreen fills both orientations, pins the app top (status area), and removes side bars.
-    CGSize portraitScene = CGSizeMake(414, 896), safePortrait = CGSizeMake(414, 771);
-    CGFloat portraitFill = MWContentScale(portraitScene, safePortrait, true);
-    CGPoint portraitCenter = MWContentCenter(portraitScene, safePortrait, portraitFill, true);
-    assert(portraitScene.width * portraitFill >= safePortrait.width);
-    assert(portraitCenter.y - portraitScene.height * portraitFill / 2 == 0);
-    assert(portraitScene.height * portraitFill > safePortrait.height);
-    CGSize landscapeScene = CGSizeMake(896, 414), safeLandscape = CGSizeMake(896, 339);
-    CGFloat landscapeFill = MWContentScale(landscapeScene, safeLandscape, true);
-    CGPoint landscapeCenter = MWContentCenter(landscapeScene, safeLandscape, landscapeFill, true);
-    assert(landscapeScene.width * landscapeFill >= safeLandscape.width);
-    assert(landscapeCenter.y - landscapeScene.height * landscapeFill / 2 == 0);
-    assert(MWContentScale(portraitScene, safePortrait, false) < portraitFill);
+    // The green button leaves the status bar and title above the app. The full
+    // scene, including the bottom row, fits the available height at 1:1.
+    CGRect maximized = MWMaximizedFrame(CGRectMake(0, 0, 414, 896), 44, 34);
+    assert(CGRectEqualToRect(maximized, CGRectMake(0, 44, 414, 828)));
+    CGSize area = MWAppViewport(maximized.size);
+    assert(CGSizeEqualToSize(area, CGSizeMake(414, 796)));
+    CGSize scene = MWTargetSceneSize(phone, area, true, false);
+    assert(CGSizeEqualToSize(scene, area));
+    CGSize scale = MWContentScale(scene, area, true);
+    assert(scale.width == 1 && scale.height == 1);
+    assert(CGRectGetMinY(maximized) + MW_TITLEBAR_H + scene.height * scale.height == 872);
+    assert(CGSizeEqualToSize(MWTargetSceneSize(phone, area, false, false), phone));
+
+    // Landscape uses the complete width and swaps axes exactly once at the
+    // scene boundary. Restoring reverts to the native scene size.
+    CGRect wide = MWMaximizedFrame(CGRectMake(0, 0, 896, 414), 0, 21);
+    assert(CGRectGetMaxY(wide) == 394);
+    CGSize wideArea = MWAppViewport(wide.size);
+    CGSize wideScene = MWTargetSceneSize(phone, wideArea, true, true);
+    assert(CGSizeEqualToSize(wideScene, CGSizeMake(362, 896)));
+    assert(CGSizeEqualToSize(MWVisualSize(wideScene, true), wideArea));
+    assert(CGSizeEqualToSize(MWTargetSceneSize(phone, wideArea, false, true), phone));
+    assert(CGRectGetMaxY(MWMaximizedFrame(CGRectMake(0, 0, 375, 667), 20, 0)) == 667);
+
+    // Fixed-size fallback: both edges meet the viewport, including when
+    // landscape is requested. Normal floating mode remains proportional.
+    CGSize fallback = MWContentScale(phone, area, true);
+    assert(fabs(phone.width * fallback.width - area.width) < 0.001);
+    assert(fabs(phone.height * fallback.height - area.height) < 0.001);
+    CGSize wideFallback = MWContentScale(MWVisualSize(phone, true), wideArea, true);
+    assert(fabs(phone.height * wideFallback.width - wideArea.width) < 0.001);
+    assert(fabs(phone.width * wideFallback.height - wideArea.height) < 0.001);
+    CGSize fit = MWContentScale(phone, area, false);
+    assert(fit.width == fit.height && fit.height < 1);
+
+    // YouTube's player-triggered rotation from portrait needs the opposite
+    // landscape side. Preserve a manual landscape and honor one-sided players.
+    assert(MWPlayerLandscapeRight(false, false, true, true));
+    assert(!MWPlayerLandscapeRight(true, false, true, true));
+    assert(!MWPlayerLandscapeRight(false, true, true, true));
+    assert(MWPlayerLandscapeRight(true, true, true, true));
+    assert(!MWPlayerLandscapeRight(false, false, true, false));
+    assert(MWPlayerLandscapeRight(true, false, false, true));
 
     // A 16:9 video in portrait should fit the screen, within half a point of rounding.
     CGRect screen = CGRectMake(0, 44, 414, 818);
