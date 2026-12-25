@@ -8,6 +8,18 @@
 // Keep the title controls usable without imposing a 128pt content height on video.
 #define MW_MIN_WINDOW_H    (MW_TITLEBAR_H + 72.0)
 
+// Lock Screen and Notification Center share the same cover sheet. Face ID can
+// unlock before the user dismisses it; keep that particular sheet private.
+typedef enum {
+    MWInteractive, MWBehindPanel, MWLocked
+} MWPresentation;
+
+static inline MWPresentation MWPresentationForSurfaces(MWPresentation previous, bool locked,
+                                                       bool coverSheet, bool controlCenter) {
+    if (locked || (previous == MWLocked && coverSheet)) return MWLocked;
+    return coverSheet || controlCenter ? MWBehindPanel : MWInteractive;
+}
+
 // The scene stays at the display's native point size. Only its host's axes swap.
 static inline CGSize MWVisualSize(CGSize fixed, bool landscape) {
     return landscape ? CGSizeMake(fixed.height, fixed.width) : fixed;
@@ -27,6 +39,17 @@ static inline CGFloat MWCornerWidthDelta(CGFloat dx, CGFloat dy, CGFloat aspect)
     CGFloat distance = fabs(dx) + fabs(dy);
     if (distance == 0) return 0;
     return (dx * fabs(dx) + aspect * dy * fabs(dy)) / distance;
+}
+
+// Fit or fill a scene with one uniform scale; fill crops overflow at the pinned top edge.
+static inline CGFloat MWContentScale(CGSize content, CGSize viewport, bool fill) {
+    if (content.width <= 0 || content.height <= 0 || viewport.width <= 0 || viewport.height <= 0) return 0;
+    CGFloat x = viewport.width / content.width, y = viewport.height / content.height;
+    return fill ? fmax(x, y) : fmin(x, y);
+}
+
+static inline CGPoint MWContentCenter(CGSize content, CGSize viewport, CGFloat scale, bool pinTop) {
+    return CGPointMake(viewport.width / 2, pinTop ? content.height * scale / 2 : viewport.height / 2);
 }
 
 // Fit with one scale factor for both axes, even when a safe area is too small
