@@ -33,6 +33,20 @@ static void MWPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
     return v ? [v boolValue] : YES;
 }
 
++ (BOOL)sidebarHoldToMove {
+    return [MWPrefValue(@"sidebarHoldToMove") boolValue];
+}
+
++ (void)saveSidebarOnLeft:(BOOL)left offset:(CGFloat)offset {
+    if (!isfinite(offset)) return;
+    NSDictionary *values = @{@"sidebarSide": @(left ? 0 : 1), @"sidebarOffset": @(MAX(0, MIN(1, offset)))};
+    CFPreferencesSetMultiple((__bridge CFDictionaryRef)values, NULL, kMWDomain,
+                             kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesAppSynchronize(kMWDomain);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         CFSTR("com.ministage/prefschanged"), NULL, NULL, YES);
+}
+
 + (NSInteger)sidebarSide {
     id v = MWPrefValue(@"sidebarSide");
     return v ? ([v integerValue] == 0 ? 0 : 1) : 1;
