@@ -11,14 +11,17 @@
 
 + (instancetype)sharedInstance;
 + (void)setSharedInstance:(MWPassthroughWindow *)instance;
-+ (MWPassthroughWindow *)keyboardWindow;
-+ (void)setKeyboardWindow:(MWPassthroughWindow *)window;
++ (void)attachKeyboardView:(UIView *)view orientation:(UIInterfaceOrientation)orientation;
++ (void)updateKeyboardView:(UIView *)view orientation:(UIInterfaceOrientation)orientation;
++ (void)detachKeyboardView:(UIView *)view;
++ (void)refreshFullscreenWindowLevel;
 + (BOOL)isSystemOverlaySuppressed;
-+ (void)setSystemOverlaySuppressed:(BOOL)suppressed;
++ (void)setScreenLocked:(BOOL)locked coverSheet:(BOOL)cover controlCenter:(BOOL)control
+       belowWindowLevel:(UIWindowLevel)level;
 + (BOOL)isWindowed:(NSString *)bundleID;
 + (void)addWindowedId:(NSString *)bundleID;
 + (void)removeWindowedId:(NSString *)bundleID;
-+ (void)notifyUpdateLayers;
++ (void)notifyUpdateLayersForManager:(id)manager;
 
 + (UIView *)hostView;
 + (UIInterfaceOrientation)hostOrientation;
@@ -27,7 +30,5 @@
 + (MWWindowView *)windowViewForScene:(id)scene;
 + (void)notifyHostBoundsChanged;
 + (NSArray<NSString *> *)minimizedBundleIDs;   // apps whose window is currently minimized
-
-- (instancetype)initWithNoRotation;
 
 @end
