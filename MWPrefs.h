@@ -8,6 +8,8 @@ extern NSString *const MWPrefsDidChangeNotification;
 + (void)start;                         // listen for changes made in Settings
 
 + (BOOL)sidebarEnabled;                // default YES
++ (BOOL)sidebarHoldToMove;             // default NO, swipe still opens the panel
++ (void)saveSidebarOnLeft:(BOOL)left offset:(CGFloat)offset;
 + (NSInteger)sidebarSide;              // 0 = left, 1 = right (default)
 + (CGFloat)sidebarOffset;              // vertical position 0...1 (default 0.45)
 + (CGFloat)sidebarScale;               // panel / icon size 0.5...1 (default 1)
