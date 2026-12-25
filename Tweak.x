@@ -13,67 +13,120 @@
 
 // A single main-queue timer per launch, shared by sidebar, shortcut and switcher.
 static NSMutableDictionary<NSString *, dispatch_source_t> *mw_pendingLaunches;
+static void mw_finishLaunch(NSString *bundleID, BOOL opened);
 static int mw_lockStateToken = -1;
-static NSUInteger mw_overlayRefreshToken = 0;
-static BOOL mw_overlayRefreshPending = NO;
-static BOOL mw_systemSurfaceTransitioning = NO;
+static NSHashTable<UIWindow *> *mw_panelWindows;
+static __weak UIViewController *mw_coverController;
+static __weak UIViewController *mw_controlController;
 
-static BOOL mw_controllerVisible(NSString *className) {
-    Class cls = NSClassFromString(className);
-    SEL sharedSelector = @selector(sharedInstance);
-    if (!cls || ![cls respondsToSelector:sharedSelector]) return NO;
-    id controller = ((id (*)(id, SEL))objc_msgSend)(cls, sharedSelector);
-    SEL visibleSelector = @selector(isVisible);
-    if (!controller || ![controller respondsToSelector:visibleSelector]) return NO;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(controller, visibleSelector);
+static id mw_sharedController(NSString *name) {
+    Class cls = NSClassFromString(name);
+    SEL sel = @selector(sharedInstance);
+    return [cls respondsToSelector:sel] ? ((id (*)(id, SEL))objc_msgSend)(cls, sel) : nil;
 }
 
-static BOOL mw_screenLocked(void) {
-    Class cls = NSClassFromString(@"SBLockScreenManager");
-    SEL sharedSelector = @selector(sharedInstance);
-    if (!cls || ![cls respondsToSelector:sharedSelector]) return NO;
-    id manager = ((id (*)(id, SEL))objc_msgSend)(cls, sharedSelector);
-    SEL lockedSelector = @selector(isUILocked);
-    if (!manager || ![manager respondsToSelector:lockedSelector]) return NO;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSelector);
+static BOOL mw_flag(id object, SEL selector) {
+    return [object respondsToSelector:selector] && ((BOOL (*)(id, SEL))objc_msgSend)(object, selector);
 }
 
+static BOOL mw_screenLocked(id manager) {
+    uint64_t state = 0;
+    BOOL known = mw_lockStateToken >= 0 && notify_get_state(mw_lockStateToken, &state) == NOTIFY_STATUS_OK;
+    if (known && state) return YES;
+    UIApplication *app = UIApplication.sharedApplication;
+    SEL locked = NSSelectorFromString(@"isUILocked");
+    if (mw_flag(manager, locked) || mw_flag(app, NSSelectorFromString(@"isLocked"))) return YES;
+    // Don't expose the edge window while SpringBoard is still initializing.
+    return !known && ![manager respondsToSelector:locked] && ![app respondsToSelector:NSSelectorFromString(@"isLocked")];
+}
+
+typedef NS_ENUM(NSUInteger, MWPanelKind) { MWNoPanel, MWCoverSheet, MWControlCenter };
+
+static MWPanelKind mw_panelKind(UIWindow *window) {
+    if (!window || window.screen != UIScreen.mainScreen || [window isKindOfClass:MWPassthroughWindow.class])
+        return MWNoPanel;
+    NSString *name = NSStringFromClass(window.class);
+    Class rootClass = window.rootViewController.class;
+    NSString *root = rootClass ? NSStringFromClass(rootClass) : nil;
+    if ([name containsString:@"ControlCenter"] || [name hasPrefix:@"CCUI"] ||
+        [root containsString:@"ControlCenter"] || [root hasPrefix:@"CCUI"]) return MWControlCenter;
+    if ([name containsString:@"CoverSheet"] || [name containsString:@"NotificationCenter"] ||
+        [name isEqualToString:@"SBLockScreenWindow"] || [root isEqualToString:@"CSCoverSheetViewController"])
+        return MWCoverSheet;
+    return MWNoPanel;
+}
+
+// Called on the main queue. Read every surface together: dismissing Control
+// Center over the lock screen or Notification Center must not re-enable input.
 static void mw_updateSystemOverlayVisibility(void) {
-    BOOL visible = mw_systemSurfaceTransitioning || mw_screenLocked() ||
-                   mw_controllerVisible(@"SBControlCenterController") ||
-                   mw_controllerVisible(@"SBNotificationCenterController");
-    [MWPassthroughWindow setSystemOverlaySuppressed:visible];
+    if (!mw_panelWindows) return;
+    id manager = mw_sharedController(@"SBLockScreenManager");
+    BOOL locked = mw_screenLocked(manager);
+    BOOL cover = mw_coverController != nil || mw_flag(manager, NSSelectorFromString(@"isLockScreenVisible")) ||
+                 mw_flag(mw_sharedController(@"SBNotificationCenterController"), NSSelectorFromString(@"isVisible"));
+    BOOL control = mw_controlController != nil ||
+                   mw_flag(mw_sharedController(@"SBControlCenterController"), NSSelectorFromString(@"isVisible"));
+    UIWindowLevel level = CGFLOAT_MAX;
+    for (UIWindow *window in mw_panelWindows) {
+        if (window.hidden) continue;
+        MWPanelKind kind = mw_panelKind(window);
+        if (kind == MWNoPanel) continue;
+        if (kind == MWCoverSheet) cover = YES;
+        if (kind == MWControlCenter) control = YES;
+        level = MIN(level, window.windowLevel);
+    }
+    UIWindow *sheet = mw_coverController.viewIfLoaded.window;
+    UIWindow *center = mw_controlController.viewIfLoaded.window;
+    if (sheet) level = MIN(level, sheet.windowLevel);
+    if (center) level = MIN(level, center.windowLevel);
+    [MWPassthroughWindow setScreenLocked:locked coverSheet:cover controlCenter:control
+                       belowWindowLevel:level];
+    if ([MWPassthroughWindow isSystemOverlaySuppressed]) {
+        for (NSString *bundleID in mw_pendingLaunches.allKeys) mw_finishLaunch(bundleID, NO);
+    }
 }
 
-static void mw_scheduleSystemOverlayRefresh(void) {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ mw_scheduleSystemOverlayRefresh(); });
-        return;
-    }
-    NSUInteger token = ++mw_overlayRefreshToken;
-    if (mw_overlayRefreshPending) return;
-    mw_overlayRefreshPending = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        mw_overlayRefreshPending = NO;
-        if (token != mw_overlayRefreshToken) {
-            mw_scheduleSystemOverlayRefresh();
-            return;
-        }
-        mw_updateSystemOverlayVisibility();
+// Apply immediately on entry. Recheck after interactive transitions settle,
+// including a pull that was cancelled or an unlock with the sheet still up.
+static void mw_surfaceChanged(void) {
+    if (!mw_panelWindows) return;
+    mw_updateSystemOverlayVisibility();
+    static NSUInteger generation;
+    NSUInteger current = ++generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (current == generation) mw_updateSystemOverlayVisibility();
     });
 }
 
 static void mw_startSystemOverlayMonitoring(void) {
-    if (mw_lockStateToken < 0) {
-        notify_register_dispatch("com.apple.springboard.lockstate", &mw_lockStateToken,
+    mw_panelWindows = [NSHashTable weakObjectsHashTable];
+    if (notify_register_dispatch("com.apple.springboard.lockstate", &mw_lockStateToken,
                                  dispatch_get_main_queue(), ^(int token) {
-            mw_scheduleSystemOverlayRefresh();
-        });
+        mw_surfaceChanged();
+    }) != NOTIFY_STATUS_OK) mw_lockStateToken = -1;
+
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSString *name in @[UIWindowDidBecomeVisibleNotification, UIWindowDidBecomeHiddenNotification]) {
+        [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            UIWindow *window = note.object;
+            if (window.hidden) {
+                // UIKit can clear the root controller before announcing the hide.
+                if (![mw_panelWindows containsObject:window]) return;
+                [mw_panelWindows removeObject:window];
+            } else {
+                if (mw_panelKind(window) == MWNoPanel) return;
+                [mw_panelWindows addObject:window];
+            }
+            mw_surfaceChanged();
+        }];
     }
-    // Read the current state synchronously at SpringBoard startup so an already
-    // locked device never briefly exposes MiniStage while the debounce is pending.
-    mw_updateSystemOverlayVisibility();
-    mw_scheduleSystemOverlayRefresh();
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (!window.hidden && mw_panelKind(window) != MWNoPanel) [mw_panelWindows addObject:window];
+        }
+    }
+    mw_surfaceChanged();
 }
 
 static void mw_recordMRU(NSString *bundleID);
@@ -185,7 +238,7 @@ static _UISceneLayerHostContainerView *mw_createSceneContainer(FBScene *scene) {
 
 static BOOL mw_createWindowForApp(NSString *bundleID, FBScene *scene) {
     UIView *targetView = [MWPassthroughWindow hostView];
-    if (!targetView) return NO;
+    if (!targetView || [MWPassthroughWindow isSystemOverlaySuppressed]) return NO;
     MWWindowView *windowView = nil;
     @try {
         UIView *contentView = mw_createSceneContainer(scene);
@@ -278,12 +331,13 @@ static void mw_finishLaunch(NSString *bundleID, BOOL opened) {
 }
 
 static void mw_openWindow(NSString *bundleID, NSString *sceneID, BOOL launch) {
-    if (!bundleID.length || [bundleID isEqualToString:@"com.apple.springboard"] || mw_screenLocked()) return;
+    if (!bundleID.length || [bundleID isEqualToString:@"com.apple.springboard"]) return;
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ mw_openWindow(bundleID, sceneID, launch); });
         return;
     }
-    if (mw_pendingLaunches[bundleID]) return;
+    mw_updateSystemOverlayVisibility();
+    if ([MWPassthroughWindow isSystemOverlaySuppressed] || mw_pendingLaunches[bundleID]) return;
     MWWindowView *existing = [MWPassthroughWindow windowViewForBundleID:bundleID];
     if (existing) {
         if (existing.isMinimized) [existing restoreAnimated:YES];
@@ -301,6 +355,7 @@ static void mw_openWindow(NSString *bundleID, NSString *sceneID, BOOL launch) {
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 300 * NSEC_PER_MSEC, 0);
     __block int attempts = 0;
     dispatch_source_set_event_handler(timer, ^{
+        if ([MWPassthroughWindow isSystemOverlaySuppressed]) { mw_finishLaunch(bundleID, NO); return; }
         @try {
             FBScene *scene = sceneID.length ? [MWSceneHelper getFBScene:sceneID] : nil;
             if (!scene) scene = [MWSceneHelper getFBScene:bundleID];
@@ -360,7 +415,6 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
     window.windowLevel = UIWindowLevelAlert - 1;
     [MWPassthroughWindow setSharedInstance:window];
-    window.hidden = NO;
     MW_LOG(@"Passthrough window created");
 
     [MWPrefs start];
@@ -369,35 +423,45 @@ void MWOpenAppInWindow(NSString *bundleID) {
 }
 %end
 
-// Keep MiniStage windows out of system surfaces and restore them after transition.
-// Query the controller's final visibility after its animation has started.
-%hook SBControlCenterController
-- (void)presentAnimated:(BOOL)animated completion:(id)completion {
-    mw_systemSurfaceTransitioning = YES;
-    [MWPassthroughWindow setSystemOverlaySuppressed:YES];
+// Interactive pulls don't necessarily use presentAnimated:completion:. UIKit
+// also reports a cancelled gesture through the appearance lifecycle.
+%hook CSCoverSheetViewController
+- (void)viewWillAppear:(BOOL)animated {
+    mw_coverController = (UIViewController *)self;
+    mw_surfaceChanged();
     %orig;
-    mw_scheduleSystemOverlayRefresh();
 }
-
-- (void)dismissAnimated:(BOOL)animated completion:(id)completion {
+- (void)viewDidAppear:(BOOL)animated {
     %orig;
-    mw_systemSurfaceTransitioning = NO;
-    mw_scheduleSystemOverlayRefresh();
+    mw_coverController = (UIViewController *)self;
+    mw_surfaceChanged();
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    UIWindow *window = ((UIViewController *)self).viewIfLoaded.window;
+    %orig;
+    if (mw_coverController == (UIViewController *)self) mw_coverController = nil;
+    if (window) [mw_panelWindows removeObject:window];
+    mw_surfaceChanged();
 }
 %end
 
-%hook SBNotificationCenterController
-- (void)presentAnimated:(BOOL)animated completion:(id)completion {
-    mw_systemSurfaceTransitioning = YES;
-    [MWPassthroughWindow setSystemOverlaySuppressed:YES];
+%hook CCUIModularControlCenterOverlayViewController
+- (void)viewWillAppear:(BOOL)animated {
+    mw_controlController = (UIViewController *)self;
+    mw_surfaceChanged();
     %orig;
-    mw_scheduleSystemOverlayRefresh();
 }
-
-- (void)dismissAnimated:(BOOL)animated completion:(id)completion {
+- (void)viewDidAppear:(BOOL)animated {
     %orig;
-    mw_systemSurfaceTransitioning = NO;
-    mw_scheduleSystemOverlayRefresh();
+    mw_controlController = (UIViewController *)self;
+    mw_surfaceChanged();
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    UIWindow *window = ((UIViewController *)self).viewIfLoaded.window;
+    %orig;
+    if (mw_controlController == (UIViewController *)self) mw_controlController = nil;
+    if (window) [mw_panelWindows removeObject:window];
+    mw_surfaceChanged();
 }
 %end
 
@@ -439,7 +503,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
 %new
 - (void)mw_longPressAction:(UIGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (gesture.state != UIGestureRecognizerStateBegan || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
 
     MW_LOG(@"Long press detected on SBFluidSwitcherItemContainer");
 
@@ -493,7 +557,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 
 %new
 - (void)mw_longPressAction:(UIGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (gesture.state != UIGestureRecognizerStateBegan || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
 
     MW_LOG(@"Long press detected on SBAppSwitcherPageView");
 
@@ -580,7 +644,7 @@ void MWOpenAppInWindow(NSString *bundleID) {
 %hook FBSceneLayerManager
 - (void)_setLayers:(id)layers {
     %orig;
-    [MWPassthroughWindow notifyUpdateLayers];
+    [MWPassthroughWindow notifyUpdateLayersForManager:self];
 }
 %end
 
