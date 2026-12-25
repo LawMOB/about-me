@@ -19,10 +19,9 @@ extern void MWOpenAppInWindow(NSString *bundleID);
 - (void)raise;                // keep above windows and dock
 - (void)hostBoundsDidChange;
 - (void)systemOverlayVisibilityDidChange;
-- (CGPoint)handleCenter;      // middle of the edge line (host coordinates): windows open from / minimize into it
-- (CGSize)handleSize;
-- (void)pulseHandle;          // small bump of the edge line (a window was minimized into the sidebar)
-- (CGPoint)iconCenterForBundleID:(NSString *)bundleID;   // host coordinates of the app's sidebar icon
-- (CGPoint)minimizeAnchor;     // host coordinates; minimized windows shrink toward / grow from here
+// Window animation endpoints in host coordinates. Only the tapped app uses the icon.
+- (CGRect)launchRectForBundleID:(NSString *)bundleID;
+- (CGRect)minimizeRect;
+- (void)pulseHandle;
 
 @end
