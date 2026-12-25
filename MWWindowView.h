@@ -28,6 +28,7 @@
 - (void)mw_presentAnimated;
 - (void)mw_bringToFront;
 - (void)mw_hostBoundsDidChange;
+- (void)mw_maintainScene;
 - (void)minimizeAnimated:(BOOL)animated;
 - (void)restoreAnimated:(BOOL)animated;
 - (void)toggleFullscreenAnimated:(BOOL)animated;
