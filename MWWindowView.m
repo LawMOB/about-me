@@ -163,6 +163,11 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 
 #pragma mark - Private state
 
+typedef NS_ENUM(NSUInteger, MWWindowMotion) {
+    MWWindowEnter, MWWindowMinimize, MWWindowClose
+};
+static NSString *const MWWindowMotionKey = @"mw.windowMotion";
+
 @interface MWWindowView () <UIGestureRecognizerDelegate>
 
 @property (nonatomic, strong) UIView *chromeView;
@@ -174,6 +179,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic, readwrite) BOOL isFullscreen;
 @property (nonatomic) BOOL closing;
 @property (nonatomic) BOOL tornDown;
+@property (nonatomic) NSUInteger motionID;
 @property (nonatomic) BOOL isYouTube;
 
 @property (nonatomic, strong) UIView *scaleView;   // plain wrapper that carries the scale transform (PullOver style)
@@ -214,6 +220,7 @@ typedef NS_OPTIONS(NSUInteger, MWEdge) {
 @property (nonatomic, strong) UIView *keyboardHostView;
 
 - (void)mw_teardown;
+- (void)mw_playMotion:(MWWindowMotion)motion animated:(BOOL)animated;
 - (void)mw_listenForVideoFullscreen;
 - (void)mw_videoFullscreenChanged:(BOOL)fullscreen;
 @end
@@ -1004,13 +1011,7 @@ static NSArray *MWLayerArray(id collection) {
 
     [self mw_bringToFront];
 
-    // Opens out of the middle of the sidebar line (see mw_flyToPlace:). The quick fade hides the very first,
-    // razor-thin frames.
-    self.alpha = 0;
-    self.transform = CGAffineTransformIdentity;
-    [self mw_flyToPlace:YES completion:^{ [self mw_clearFlyAnimations]; }];
-    [UIView animateWithDuration:0.14 delay:0.02 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{ self.alpha = 1; } completion:nil];
+    [self mw_playMotion:MWWindowEnter animated:YES];
 }
 
 #pragma mark - Host changes (rotation etc.)
@@ -1034,6 +1035,7 @@ static NSArray *MWLayerArray(id collection) {
     UIInterfaceOrientation orientation = [MWPassthroughWindow hostOrientation];
     if (CGRectEqualToRect(safe, self.lastSafeBounds) && orientation == self.lastHostOrientation) return;
     self.lastSafeBounds = safe;
+    if (self.isOpen) [self.layer removeAnimationForKey:MWWindowMotionKey];
     if (orientation != self.lastHostOrientation) {
         self.lastHostOrientation = orientation;
         [self mw_followHostOrientation];
@@ -1044,11 +1046,12 @@ static NSArray *MWLayerArray(id collection) {
 #pragma mark - Title bar: move & full screen
 
 - (void)titleBarPanAction:(UIPanGestureRecognizer *)gesture {
-    if (self.isFullscreen || self.closing || !self.superview) return;
+    if (self.isFullscreen || self.isMinimized || self.closing || !self.superview) return;
 
     CGPoint loc = [gesture locationInView:self.superview];
     switch (gesture.state) {
         case UIGestureRecognizerStateBegan: {
+            [self.layer removeAnimationForKey:MWWindowMotionKey];
             CGPoint c = self.center;
             self.dragOffset = CGPointMake(loc.x - c.x, loc.y - c.y);
             [self mw_bringToFront];
@@ -1108,6 +1111,7 @@ static NSArray *MWLayerArray(id collection) {
     UIGestureRecognizerState state = gesture.state;
     if (state == UIGestureRecognizerStateBegan) {
         if (self.activeResize || self.isFullscreen || self.isMinimized || self.closing || !self.superview) return;
+        [self.layer removeAnimationForKey:MWWindowMotionKey];
         self.resizeStartFrame = self.frame;
         self.activeResize = gesture;
         [self mw_bringToFront];
@@ -1158,6 +1162,7 @@ static NSArray *MWLayerArray(id collection) {
     if (self.isMinimized || self.closing || !self.superview) return;
     [self mw_bringToFront];
 
+    [self.layer removeAnimationForKey:MWWindowMotionKey];
     self.isFullscreen = !self.isFullscreen;
     [self mw_updateRotateButton];
     [MWPassthroughWindow refreshFullscreenWindowLevel];
@@ -1170,69 +1175,116 @@ static NSArray *MWLayerArray(id collection) {
     [self minimizeAnimated:YES];
 }
 
-// ---- Window <-> sidebar line ---------------------------------------------------------------------
-// A window opens out of the middle of the sidebar line and minimizes back into it. The window starts as a thin
-// capsule exactly on the line; its top and bottom stretch away from the middle first (height), then it widens
-// (width) while the centre travels to its place - each on its own spring / timing, which is what makes it look
-// like the line unfolds into the window. Done with layer animations so width and height can move separately.
-
-static CASpringAnimation *MWSpringAnim(NSString *keyPath, id from, id to, CGFloat stiffness, CGFloat damping, CFTimeInterval delay) {
-    CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:keyPath];
-    a.fromValue = from;
-    a.toValue = to;
-    a.mass = 1.0;
-    a.stiffness = stiffness;
-    a.damping = damping;
-    a.initialVelocity = 0;
-    a.duration = a.settlingDuration;
-    a.beginTime = CACurrentMediaTime() + delay;
-    a.fillMode = kCAFillModeBoth;
-    return a;
+// Animate only the window's presentation transform. Its saved frame, the hosted
+// scene's bounds and the touch transform always stay at the real window size.
+static CATransform3D MWWindowPose(CGFloat x, CGFloat y, CGFloat sx, CGFloat sy) {
+    CATransform3D t = CATransform3DMakeScale(sx, sy, 1);
+    t.m41 = x;
+    t.m42 = y;
+    return t;
 }
 
-static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInterval duration, CFTimeInterval delay) {
-    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:keyPath];
-    a.fromValue = from;
-    a.toValue = to;
-    a.duration = duration;
-    a.beginTime = CACurrentMediaTime() + delay;
-    a.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.45 :0.0 :0.2 :1.0];
-    a.fillMode = kCAFillModeBoth;
-    a.removedOnCompletion = NO;
-    return a;
+- (CATransform3D)mw_poseAtRect:(CGRect)rect {
+    CGSize size = self.bounds.size;
+    return MWWindowPose(CGRectGetMidX(rect) - self.center.x, CGRectGetMidY(rect) - self.center.y,
+                        MAX(0.005, rect.size.width / MAX(size.width, 1)),
+                        MAX(0.02, rect.size.height / MAX(size.height, 1)));
 }
 
-// toPlace == YES: line -> window (open / restore).  NO: window -> line (minimize).
-- (void)mw_flyToPlace:(BOOL)toPlace completion:(void (^)(void))completion {
-    MWSidebar *sb = [MWSidebar sharedSidebar];
-    CGPoint line = [sb handleCenter];
-    CGSize ls = [sb handleSize];
-    CGPoint place = self.center;
-    CGSize ws = self.bounds.size;
-    CGFloat sx0 = MAX(0.004, ls.width / MAX(ws.width, 1.0));
-    CGFloat sy0 = MAX(0.02, ls.height / MAX(ws.height, 1.0));
+static CASpringAnimation *MWWindowArrival(CATransform3D start, BOOL fullscreen) {
+    CASpringAnimation *spring = [CASpringAnimation animationWithKeyPath:@"transform"];
+    spring.fromValue = [NSValue valueWithCATransform3D:start];
+    spring.toValue = [NSValue valueWithCATransform3D:CATransform3DIdentity];
+    spring.mass = 1;
+    spring.stiffness = 400;
+    spring.damping = fullscreen ? 40 : 31;   // no overshoot past the status bar when maximized
+    spring.duration = spring.settlingDuration;
+    return spring;
+}
 
-    CALayer *L = self.layer;
-    [L removeAllAnimations];
-    [CATransaction begin];
-    [CATransaction setCompletionBlock:^{ if (completion) completion(); }];
-    if (toPlace) {
-        [L addAnimation:MWSpringAnim(@"transform.scale.y", @(sy0), @1.0, 200, 24, 0.0) forKey:@"mw.sy"];
-        [L addAnimation:MWSpringAnim(@"transform.scale.x", @(sx0), @1.0, 150, 21, 0.07) forKey:@"mw.sx"];
-        [L addAnimation:MWSpringAnim(@"position", [NSValue valueWithCGPoint:line], [NSValue valueWithCGPoint:place], 170, 22, 0.0) forKey:@"mw.pos"];
+static CAKeyframeAnimation *MWWindowDeparture(CATransform3D start, CATransform3D end, BOOL minimize) {
+    CATransform3D mid;
+    if (minimize) {
+        // Take a shallow arc towards either edge, folding the width slightly ahead of the height.
+        CGFloat dx = end.m41 - start.m41, dy = end.m42 - start.m42;
+        CGFloat lift = MIN(20.0, fabs(dx) * 0.10);
+        mid = MWWindowPose(start.m41 + dx * 0.28, start.m42 + dy * 0.28 - lift,
+                           start.m11 + (end.m11 - start.m11) * 0.36,
+                           start.m22 + (end.m22 - start.m22) * 0.28);
     } else {
-        // width collapses first, then the top and bottom curl back into the line
-        [L addAnimation:MWEaseAnim(@"transform.scale.x", @1.0, @(sx0), 0.30, 0.0) forKey:@"mw.sx"];
-        [L addAnimation:MWEaseAnim(@"transform.scale.y", @1.0, @(sy0), 0.36, 0.10) forKey:@"mw.sy"];
-        [L addAnimation:MWEaseAnim(@"position", [NSValue valueWithCGPoint:place], [NSValue valueWithCGPoint:line], 0.46, 0.0) forKey:@"mw.pos"];
+        // Lift by a few points before dropping away, even if the tap interrupted a launch.
+        mid = MWWindowPose(start.m41, start.m42 - 4, start.m11 * 0.97, start.m22 * 0.97);
     }
-    [CATransaction commit];
+    CAKeyframeAnimation *flight = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+    flight.values = @[[NSValue valueWithCATransform3D:start], [NSValue valueWithCATransform3D:mid],
+                      [NSValue valueWithCATransform3D:end]];
+    flight.keyTimes = @[@0, minimize ? @0.40 : @0.24, @1];
+    flight.timingFunctions = minimize ? @[
+        [CAMediaTimingFunction functionWithControlPoints:0.34 :0.0 :0.68 :0.35],
+        [CAMediaTimingFunction functionWithControlPoints:0.34 :0.41 :0.28 :1.0]
+    ] : @[
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
+        [CAMediaTimingFunction functionWithControlPoints:0.32 :0.0 :0.50 :1.0]
+    ];
+    flight.duration = minimize ? 0.36 : 0.25;
+    return flight;
 }
 
-- (void)mw_clearFlyAnimations {
-    [self.layer removeAnimationForKey:@"mw.sx"];
-    [self.layer removeAnimationForKey:@"mw.sy"];
-    [self.layer removeAnimationForKey:@"mw.pos"];
+- (void)mw_playMotion:(MWWindowMotion)motion animated:(BOOL)animated {
+    BOOL entering = motion == MWWindowEnter;
+    BOOL minimizing = motion == MWWindowMinimize;
+    BOOL move = animated && !UIAccessibilityIsReduceMotionEnabled();
+    MWSidebar *sidebar = [MWSidebar sharedSidebar];
+    CGRect origin = entering ? [sidebar launchRectForBundleID:self.bundleIdentifier] : CGRectZero;
+
+    // Reversing a minimize starts at the visible pose. An old completion must
+    // never hide a restored window or remove its new animation.
+    NSUInteger ticket = ++_motionID;
+    CALayer *layer = self.layer;
+    CALayer *visible = [layer animationForKey:MWWindowMotionKey] ? layer.presentationLayer : nil;
+    CATransform3D start = visible ? visible.transform : CATransform3DIdentity;
+    CGFloat opacity = visible ? visible.opacity : (entering ? 0.0 : 1.0);
+    [layer removeAnimationForKey:MWWindowMotionKey];
+    [UIView performWithoutAnimation:^{ self.alpha = entering ? 1.0 : 0.0; }];
+    void (^finish)(void) = ^{
+        if (ticket != self.motionID || self.tornDown) return;
+        if (minimizing && self.isMinimized) {
+            self.hidden = YES;
+            if (move) [sidebar pulseHandle];
+        } else if (motion == MWWindowClose) {
+            [self mw_teardown];
+        }
+    };
+    if (!animated) { finish(); return; }
+
+    CAAnimation *travel = nil;
+    if (move && entering) {
+        if (!visible) start = [self mw_poseAtRect:origin];
+        travel = MWWindowArrival(start, self.isFullscreen);
+    } else if (move) {
+        CATransform3D end = minimizing ? [self mw_poseAtRect:sidebar.minimizeRect]
+            : MWWindowPose(start.m41, start.m42 + 22, start.m11 * 0.74, start.m22 * 0.74);
+        travel = MWWindowDeparture(start, end, minimizing);
+    }
+
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(opacity);
+    fade.toValue = @(self.alpha);
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:(entering ? kCAMediaTimingFunctionEaseOut
+                                                                          : kCAMediaTimingFunctionEaseIn)];
+    fade.duration = 0.14;
+    if (move && !entering) {
+        fade.beginTime = travel.duration * (minimizing ? 0.60 : 0.18);
+        fade.duration = travel.duration - fade.beginTime;
+        fade.fillMode = kCAFillModeBackwards;
+    }
+    CAAnimationGroup *group = [CAAnimationGroup animation];
+    group.animations = travel ? @[travel, fade] : @[fade];
+    group.duration = MAX(travel.duration, fade.beginTime + fade.duration);
+    [CATransaction begin];
+    if (!entering) [CATransaction setCompletionBlock:finish];
+    [layer addAnimation:group forKey:MWWindowMotionKey];
+    [CATransaction commit];
 }
 
 // Minimized = paused: the app is sent to the background and its process may sleep, like on a real device.
@@ -1283,28 +1335,12 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
     self.isOpen = NO;
     [self mw_setAppPaused:YES];
 
-    // Folds back into the middle of the sidebar line (see mw_flyToPlace:), fading out only at the very end.
-    void (^finish)(void) = ^{
-        if (!self.isMinimized) return;           // restored while animating
-        [self mw_clearFlyAnimations];
-        self.hidden = YES;
-        self.transform = CGAffineTransformIdentity;
-        self.alpha = 1;
-    };
-
-    if (animated) {
-        [self mw_flyToPlace:NO completion:finish];
-        [UIView animateWithDuration:0.12 delay:0.34 options:UIViewAnimationOptionCurveEaseIn animations:^{ self.alpha = 0; } completion:nil];
-    } else {
-        self.alpha = 0;
-        finish();
-    }
+    [self mw_playMotion:MWWindowMinimize animated:animated];
 }
 
 - (void)restoreAnimated:(BOOL)animated {
     if (!self.isMinimized || self.closing || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
 
-    [self mw_clearFlyAnimations];
     self.isMinimized = NO;
     self.isOpen = YES;
     [MWPassthroughWindow refreshFullscreenWindowLevel];
@@ -1315,24 +1351,7 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
     [self mw_bringToFront];
     [self updateLayers];
 
-    void (^settle)(BOOL) = ^(BOOL finished) {
-        // never leave a leftover scale / offset behind: touches are mapped through this transform
-        self.transform = CGAffineTransformIdentity;
-        self.alpha = 1;
-        [self setNeedsLayout];
-        [self layoutIfNeeded];
-        [self mw_layoutContent];
-    };
-
-    if (animated) {
-        self.alpha = 0;
-        self.transform = CGAffineTransformIdentity;
-        [self mw_flyToPlace:YES completion:^{ [self mw_clearFlyAnimations]; settle(YES); }];
-        [UIView animateWithDuration:0.14 delay:0.02 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
-                         animations:^{ self.alpha = 1; } completion:nil];
-    } else {
-        settle(YES);
-    }
+    [self mw_playMotion:MWWindowEnter animated:animated];
 }
 
 #pragma mark - Close (red button)
@@ -1344,13 +1363,7 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
     [self mw_detachKeyboard];
     self.userInteractionEnabled = NO;
 
-    // Closes by shrinking and sinking a little while fading out (ease in-out so it neither jerks nor lingers).
-    [UIView animateWithDuration:0.30 delay:0 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self.alpha = 0;
-        self.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.82, 0.82), CGAffineTransformMakeTranslation(0, 20));
-    } completion:^(BOOL finished) {
-        [self mw_teardown];
-    }];
+    [self mw_playMotion:MWWindowClose animated:YES];
 }
 
 - (void)mw_appDidExit {
@@ -1363,6 +1376,7 @@ static CABasicAnimation *MWEaseAnim(NSString *keyPath, id from, id to, CFTimeInt
 - (void)mw_teardown {
     if (self.tornDown) return;
     self.tornDown = YES;
+    [self.layer removeAnimationForKey:MWWindowMotionKey];
     self.isOpen = NO;
     [self mw_stopObserving];
     // Release assertions
