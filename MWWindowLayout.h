@@ -25,23 +25,27 @@ static inline CGSize MWVisualSize(CGSize fixed, bool landscape) {
     return landscape ? CGSizeMake(fixed.height, fixed.width) : fixed;
 }
 
-// A maximized window spans the display width. Recover up to 10pt of the
-// bottom inset without encroaching on the last 20pt around the home indicator.
+// The sidebar offset is relative to the usable range of handle centers.
+// This keeps both the line and its larger touch target clear of system UI.
+static inline CGRect MWSidebarTrack(CGRect safe, CGFloat zoneHeight) {
+    CGFloat height = fmax(0, safe.size.height);
+    CGFloat inset = fmin(height / 2, zoneHeight / 2 + 20.0);
+    return CGRectMake(safe.origin.x, safe.origin.y + inset, safe.size.width, height - 2 * inset);
+}
+
+static inline CGFloat MWSidebarOffset(CGRect track, CGFloat centerY, CGFloat previous) {
+    if (track.size.height <= 0) return previous;
+    return fmax(0, fmin(1, (centerY - track.origin.y) / track.size.height));
+}
+
+// Keep the complete bottom safe area free, even with a title bar above the app.
 static inline CGRect MWMaximizedFrame(CGRect host, CGFloat top, CGFloat bottom) {
-    CGFloat extra = fmin(10.0, fmax(0, bottom - 20.0));
     return CGRectMake(host.origin.x, host.origin.y + top, host.size.width,
-                      fmax(0, host.size.height - top - bottom + extra));
+                      fmax(0, host.size.height - top - bottom));
 }
 
 static inline CGSize MWAppViewport(CGSize window) {
     return CGSizeMake(window.width, fmax(0, window.height - MW_TITLEBAR_H));
-}
-
-// FrontBoard sizes are in fixed display coordinates. In the maximized state
-// the app lays itself out in the actual viewport, below the title bar.
-static inline CGSize MWTargetSceneSize(CGSize nativeSize, CGSize viewport, bool maximized, bool landscape) {
-    if (!maximized || viewport.width < 1 || viewport.height < 1) return nativeSize;
-    return MWVisualSize(viewport, landscape);
 }
 
 // The player starts its own turn when entering fullscreen from portrait.
@@ -69,9 +73,9 @@ static inline CGFloat MWCornerWidthDelta(CGFloat dx, CGFloat dy, CGFloat aspect)
     return (dx * fabs(dx) + aspect * dy * fabs(dy)) / distance;
 }
 
-// The normal window is aspect-fit. A maximized scene is normally 1:1;
-// while it is resizing, or if iOS keeps a fixed scene size, map both edges
-// onto the viewport instead of zooming past its bottom edge.
+// Never shorten a phone scene: apps can anchor their tab bar to the native
+// display bottom even when a smaller scene frame is accepted. Map the complete
+// scene onto the maximized viewport; floating windows keep a uniform scale.
 static inline CGSize MWContentScale(CGSize content, CGSize viewport, bool maximized) {
     if (content.width <= 0 || content.height <= 0 || viewport.width <= 0 || viewport.height <= 0)
         return CGSizeMake(0, 0);
