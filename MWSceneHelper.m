@@ -196,6 +196,7 @@ static BOOL mw_matchesScene(NSString *candidate, NSString *identifier) {
     @try {
         if ([scene respondsToSelector:@selector(settings)]) {
             id settings = [scene settings];
+            if ([settings respondsToSelector:@selector(isForeground)] && [settings isForeground] == fg) return;
             if ([settings respondsToSelector:@selector(mutableCopy)]) {
                 id mutableSettings = [settings mutableCopy];
                 if ([mutableSettings respondsToSelector:@selector(setForeground:)]) {
@@ -296,12 +297,12 @@ static NSMutableDictionary *_keepAliveTimers = nil;
     if (!timer) return;
     dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 1.0 * NSEC_PER_SEC, 0.1 * NSEC_PER_SEC);
     dispatch_source_set_event_handler(timer, ^{
-        FBScene *scene = [MWPassthroughWindow windowViewForBundleID:bundleID].scene;
-        if (!scene) {
+        MWWindowView *window = [MWPassthroughWindow windowViewForBundleID:bundleID];
+        if (!window.scene) {
             [self stopKeepAliveForBundleID:bundleID];
             return;
         }
-        [self setSceneForeground:scene foreground:YES];
+        [window mw_maintainScene];
     });
     dispatch_resume(timer);
     _keepAliveTimers[bundleID] = timer;
