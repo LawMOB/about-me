@@ -20,9 +20,37 @@ static inline MWPresentation MWPresentationForSurfaces(MWPresentation previous, 
     return coverSheet || controlCenter ? MWBehindPanel : MWInteractive;
 }
 
-// The scene stays at the display's native point size. Only its host's axes swap.
+// Converting between fixed and interface axes is the same swap in either direction.
 static inline CGSize MWVisualSize(CGSize fixed, bool landscape) {
     return landscape ? CGSizeMake(fixed.height, fixed.width) : fixed;
+}
+
+// A maximized window spans the display width. Recover up to 10pt of the
+// bottom inset without encroaching on the last 20pt around the home indicator.
+static inline CGRect MWMaximizedFrame(CGRect host, CGFloat top, CGFloat bottom) {
+    CGFloat extra = fmin(10.0, fmax(0, bottom - 20.0));
+    return CGRectMake(host.origin.x, host.origin.y + top, host.size.width,
+                      fmax(0, host.size.height - top - bottom + extra));
+}
+
+static inline CGSize MWAppViewport(CGSize window) {
+    return CGSizeMake(window.width, fmax(0, window.height - MW_TITLEBAR_H));
+}
+
+// FrontBoard sizes are in fixed display coordinates. In the maximized state
+// the app lays itself out in the actual viewport, below the title bar.
+static inline CGSize MWTargetSceneSize(CGSize nativeSize, CGSize viewport, bool maximized, bool landscape) {
+    if (!maximized || viewport.width < 1 || viewport.height < 1) return nativeSize;
+    return MWVisualSize(viewport, landscape);
+}
+
+// The player starts its own turn when entering fullscreen from portrait.
+// A window already rotated with the blue button needs no second turn.
+static inline bool MWPlayerLandscapeRight(bool manualRight, bool alreadyLandscape,
+                                         bool allowsLeft, bool allowsRight) {
+    if (alreadyLandscape) return manualRight;
+    if (allowsLeft != allowsRight) return allowsRight;
+    return !manualRight;
 }
 
 // Swap the app area around its center, keeping the title bar horizontal.
@@ -41,15 +69,16 @@ static inline CGFloat MWCornerWidthDelta(CGFloat dx, CGFloat dy, CGFloat aspect)
     return (dx * fabs(dx) + aspect * dy * fabs(dy)) / distance;
 }
 
-// Fit or fill a scene with one uniform scale; fill crops overflow at the pinned top edge.
-static inline CGFloat MWContentScale(CGSize content, CGSize viewport, bool fill) {
-    if (content.width <= 0 || content.height <= 0 || viewport.width <= 0 || viewport.height <= 0) return 0;
+// The normal window is aspect-fit. A maximized scene is normally 1:1;
+// while it is resizing, or if iOS keeps a fixed scene size, map both edges
+// onto the viewport instead of zooming past its bottom edge.
+static inline CGSize MWContentScale(CGSize content, CGSize viewport, bool maximized) {
+    if (content.width <= 0 || content.height <= 0 || viewport.width <= 0 || viewport.height <= 0)
+        return CGSizeMake(0, 0);
     CGFloat x = viewport.width / content.width, y = viewport.height / content.height;
-    return fill ? fmax(x, y) : fmin(x, y);
-}
-
-static inline CGPoint MWContentCenter(CGSize content, CGSize viewport, CGFloat scale, bool pinTop) {
-    return CGPointMake(viewport.width / 2, pinTop ? content.height * scale / 2 : viewport.height / 2);
+    if (maximized) return CGSizeMake(x, y);
+    CGFloat fit = fmin(x, y);
+    return CGSizeMake(fit, fit);
 }
 
 // Fit with one scale factor for both axes, even when a safe area is too small
