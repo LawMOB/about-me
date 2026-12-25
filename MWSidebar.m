@@ -30,6 +30,10 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 @end
 @implementation MWSidebarZoneWindow
 - (BOOL)canBecomeKeyWindow { return NO; }
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if ([MWPassthroughWindow isSystemOverlaySuppressed]) return nil;
+    return [super hitTest:point withEvent:event];
+}
 - (BOOL)_shouldCreateContextAsSecure { return YES; }     // see MWPassthroughWindow
 @end
 
@@ -255,7 +259,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
     }
     _zone.frame = content.bounds;
     [content addSubview:_zone];
-    _zoneWindow.hidden = ![MWPrefs sidebarEnabled] || _opened || [MWPassthroughWindow isSystemOverlaySuppressed];
+    _zoneWindow.hidden = YES; // reloadFromPrefs reveals it after layout
 }
 
 - (void)raise {
@@ -284,9 +288,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 
 - (void)systemOverlayVisibilityDidChange {
-    BOOL suppressed = [MWPassthroughWindow isSystemOverlaySuppressed];
-    if (suppressed) [self mw_cancelPull];
-    _zoneWindow.hidden = suppressed || ![MWPrefs sidebarEnabled] || _opened;
+    [self reloadFromPrefs];
 }
 
 - (void)prefsChanged {
@@ -294,14 +296,29 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 }
 
 - (void)reloadFromPrefs {
-    BOOL enabled = [MWPrefs sidebarEnabled];
-    if (!enabled) [self mw_cancelPull];
+    BOOL enabled = ![MWPassthroughWindow isSystemOverlaySuppressed] && [MWPrefs sidebarEnabled];
     self.hidden = !enabled;
-    _zoneWindow.hidden = !enabled || _opened || [MWPassthroughWindow isSystemOverlaySuppressed];
-    if (!enabled) [self closeAnimated:NO];
-    else if (_opened) [self mw_rebuildItems];
+    _zoneWindow.userInteractionEnabled = enabled;
+    if (!enabled) {
+        // The line is a separate UIWindow. Cancel both touch sources and
+        // discard any partly presented panel, even during its spring animation.
+        _zoneWindow.hidden = YES;
+        [self mw_cancelPull];
+        _opened = _morphing = NO;
+        _preparedAt = 0;
+        _panel.hidden = _backdrop.hidden = YES;
+        [_panel.layer removeAllAnimations];
+        [_scroll.layer removeAllAnimations];
+        [_backdrop.layer removeAllAnimations];
+        [_handle.layer removeAllAnimations];
+        _handle.transform = CGAffineTransformIdentity;
+        _handle.alpha = 1;
+        return;
+    }
+    if (_opened) [self mw_rebuildItems];
     [self setNeedsLayout];
     [self layoutIfNeeded];
+    _zoneWindow.hidden = _opened;
 }
 
 #pragma mark - Layout
@@ -410,14 +427,14 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 
 // Only the edge handle (and, while open, the panel / backdrop) take touches; everything else falls through.
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.hidden || self.alpha < 0.01) return nil;
+    if (self.hidden || self.alpha < 0.01 || [MWPassthroughWindow isSystemOverlaySuppressed]) return nil;
     if (!_opened) return nil;      // the edge zone lives in its own small window
     UIView *v = [super hitTest:point withEvent:event];
     return (v == self) ? nil : v;
 }
 
 - (void)mw_edgePan:(UIScreenEdgePanGestureRecognizer *)g {
-    if (_zoneDriving) return;                // the raw touches already drive the pull
+    if (self.hidden || [MWPassthroughWindow isSystemOverlaySuppressed] || _zoneDriving) return;                // the raw touches already drive the pull
     BOOL left = [self mw_onLeft];
     CGFloat tx = [g translationInView:g.view].x;
     CGFloat vx = [g velocityInView:g.view].x;
@@ -756,6 +773,7 @@ static inline CGFloat MWPS(CGFloat v) { return v * [MWPrefs sidebarScale]; }
 #pragma mark - Actions
 
 - (void)appTapped:(MWSidebarButton *)button {
+    if (self.hidden || !_opened || [MWPassthroughWindow isSystemOverlaySuppressed]) return;
     NSString *bid = button.bundleID;
     _tappedBundleID = bid;
     _tappedAt = CACurrentMediaTime();
